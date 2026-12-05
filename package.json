@@ -1,6 +1,6 @@
 {
   "name": "optivolt",
-  "version": "0.7.87",
+  "version": "0.7.88",
   "description": "Optivolt is a linear and mixed-integer optimizer for home energy systems.",
   "homepage": "https://github.com/bmesuere/optivolt#readme",
   "bugs": {
@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "express": "^5.2.1",
-    "mqtt": "^5.16.0"
+    "mqtt": "^5.17.0"
   },
   "devDependencies": {
     "@eslint/css": "^2.0.0",
@@ -37,10 +37,10 @@
     "@eslint/markdown": "^9.0.0",
     "@tailwindcss/cli": "^4.3.3",
     "@types/express": "^5.0.6",
-    "@vitest/coverage-v8": "^5.0.3",
+    "@vitest/coverage-v8": "^5.1.2",
     "dotenv-cli": "^11.0.0",
-    "eslint": "^10.12.0",
-    "globals": "^17.13.0",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "jsdom": "^31.0.1",
     "mqtt-packet": "^9.0.2",
     "nodemon": "^3.1.14",
@@ -48,7 +48,7 @@
     "tailwindcss": "^4.3.3",
     "tsx": "4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "@tailwindcss/cli": {

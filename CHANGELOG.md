@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.88 - 2026-12-05
+
+- **mqtt 5.16.1 → 5.17.0**, a security release. It changes the only runtime dependency in the add-on.
+  - [GHSA-c7vh-4qgc-w67h](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-c7vh-4qgc-w67h) (low) applies to us. After a malformed packet the client used to keep the connection open and could read the bytes of a message payload as packets. Now it closes the connection and reconnects. Our `error` handler only logs, and the planner's client reconnects every 5 s, so the client recovers on its own.
+  - [GHSA-vp96-jq7h-5x6g](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-vp96-jq7h-5x6g) (medium) does not apply. It is about `tls://` falling back to plain `ws://` in browser builds, and we connect from Node over `mqtts://`.
+  - The bug fixes include never giving a new packet an id that is still in flight, which matters because a DESS schedule write is hundreds of publishes. They also cover DUP flags and resends after a lost MQTT 5 session, and a password that contains a `:` in a URL. Our client options needed no change.
+  - Tested: the fake-broker tests pass, and a read-only connection to the production Cerbo (Venus 3.80, flashmq, TLS) reads the serial, battery SoC, the SoC limits and the DESS mode.
+- **Dev dependencies:**
+  - vitest and @vitest/coverage-v8 5.1.2, eslint 10.16.0, globals 17.15.0.
+  - `npm audit fix`: cross-spawn 7.1.2 and minimatch 11.0.10. The cross-spawn advisories are Windows-only, and cross-spawn is only used through eslint and dotenv-cli. The minimatch 10 advisory through nodemon remains, as before.
+  - mqtt-packet stays on 9 (10.0.0 is out), matching the version mqtt 5.17 itself uses. Only the fake broker in the tests uses it.
+
 ## 0.7.87 - 2026-11-21
 
 - **The theme button can follow Home Assistant's light/dark theme** (port of upstream [bmesuere/optivolt#210](https://github.com/bmesuere/optivolt/pull/210)). Inside Home Assistant the button gets a fourth state after light, *follows Home Assistant*. As an add-on the page runs in an ingress iframe on Home Assistant's own origin, so it can read the frontend's `darkMode`. Home Assistant doesn't tell iframes when its theme changes, so in this state the page checks every 2 s, and only an actual change restyles the page and redraws the charts. Outside Home Assistant, or behind a cross-origin parent, the state isn't offered, and a stored choice falls back to the system preference. The button's tooltip and label now name the current state.
