@@ -2,7 +2,7 @@
 # BSD-3-Clause), the day-ahead price forecaster behind OptiVolt's multi-day
 # horizon. Debian slim (glibc) rather than the Alpine HA base: LightGBM has no
 # musl wheels, and the manylinux wheels install on amd64 and aarch64 alike.
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-trixie
 
 # Upstream is pinned to one commit; move it deliberately (and bump the add-on
 # version in config.yaml so the new image is published).

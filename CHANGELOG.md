@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.89 - 2026-12-08
+
+- **Dev dependencies:** nodemon now gets minimatch 11.0.10 through an `overrides` entry (`"minimatch": "^11.0.8"`), replacing the 10.x copy it pulled in. This closes the remaining minimatch advisories, [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) and [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), so `npm audit` reports 0 vulnerabilities. nodemon only uses `minimatch()` itself, which is unchanged in 11, and it's a dev tool, so the add-on image is unaffected.
+- **EpexPredictor add-on 0.1.1:** security updates for its pinned Python dependencies (pillow 13.0.0, certifi 2026.11.20, dnspython 2.9.2, soupsieve 4.0.0, OpenTelemetry 1.45.2), and the base image moves from Debian 12 (bookworm, LTS only) to Debian 13 (`python:3.13-slim-trixie`). Details are in `epexpredictor/CHANGELOG.md`.
+
 ## 0.7.88 - 2026-12-05
 
 - **mqtt 5.16.1 → 5.17.0**, a security release. It changes the only runtime dependency in the add-on.
