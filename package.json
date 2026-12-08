@@ -1,6 +1,6 @@
 {
   "name": "optivolt",
-  "version": "0.7.88",
+  "version": "0.7.89",
   "description": "Optivolt is a linear and mixed-integer optimizer for home energy systems.",
   "homepage": "https://github.com/bmesuere/optivolt#readme",
   "bugs": {
@@ -58,7 +58,8 @@
       "katex": "^0.18.11"
     },
     "nodemon": {
-      "chokidar": "^4.0.3"
+      "chokidar": "^4.0.3",
+      "minimatch": "^11.0.8"
     }
   }
 }

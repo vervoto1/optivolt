@@ -1,6 +1,6 @@
 name: EpexPredictor
 slug: epexpredictor
-version: "0.1.0"
+version: "0.1.1"
 description: Local day-ahead electricity price forecast for OptiVolt's multi-day horizon
 url: https://github.com/vervoto1/optivolt
 image: "ghcr.io/vervoto1/{arch}-addon-epexpredictor"
