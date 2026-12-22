@@ -1,4 +1,5 @@
 import app from './app.ts';
+import { accessWarning } from './access-guard.ts';
 import { startAutoCalculate, stopAutoCalculate } from './services/auto-calculate.ts';
 import { startDessPriceRefresh, stopDessPriceRefresh } from './services/dess-price-refresh.ts';
 import { reconcilePvCurtailmentAtBoot, startPvCurtailment, stopPvCurtailment } from './services/pv-curtailment.ts';
@@ -36,6 +37,8 @@ process.on('SIGINT', () => { void shutdown('SIGINT'); });
 const server = app.listen(port, host, () => {
   console.log(`Server listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   console.log(`Node version: ${process.version}`);
+  const warning = accessWarning();
+  if (warning) console.warn(warning);
 
   // Temp files left by a write that a hard kill interrupted (non-blocking).
   void sweepTempFiles(resolveDataDir());

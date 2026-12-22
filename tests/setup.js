@@ -8,9 +8,12 @@ import { beforeEach } from 'vitest';
 // -> error/null, configured haUrl is used, etc.). CI has no SUPERVISOR_TOKEN,
 // so this only bites locally. Clear it before every test so the suite is
 // hermetic by default; tests that exercise the supervisor path set the token
-// explicitly inside the test body.
+// explicitly inside the test body. API_TOKEN is cleared for the same reason: with
+// one set, the access guard answers every request without it with 401.
 delete process.env.SUPERVISOR_TOKEN;
+delete process.env.API_TOKEN;
 
 beforeEach(() => {
   delete process.env.SUPERVISOR_TOKEN;
+  delete process.env.API_TOKEN;
 });

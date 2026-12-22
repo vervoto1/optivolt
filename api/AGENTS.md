@@ -12,6 +12,7 @@ Express.js HTTP server providing the OptiVolt REST API. Handles settings persist
 | File | Description |
 |------|-------------|
 | `app.ts` | Express app setup: JSON middleware, route mounting, static file serving (`app/`), error handler |
+| `access-guard.ts` | First middleware: who may use the server (ingress, token), before the body is parsed |
 | `index.ts` | Server entry point: reads `PORT`/`HOST` env vars, starts listening |
 | `types.ts` | TypeScript interfaces: `Settings`, `Data`, `DataSources`, `PredictionConfig`, `PlanRowWithDess` |
 | `http-errors.ts` | `HttpError` class, `toHttpError()`, `assertCondition()` for route error handling |
@@ -32,7 +33,7 @@ Express.js HTTP server providing the OptiVolt REST API. Handles settings persist
 - Express 5 with ESM modules and TypeScript
 - All routes return JSON; errors use `HttpError` with appropriate status codes
 - Static UI served from `app/` directory at the root path
-- Environment variables: `PORT` (3000), `HOST` (0.0.0.0), `DATA_DIR` (./data), `VRM_INSTALLATION_ID`, `VRM_TOKEN`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`
+- Environment variables: `PORT` (3000), `HOST` (0.0.0.0), `DATA_DIR` (./data), `VRM_INSTALLATION_ID`, `VRM_TOKEN`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `API_TOKEN` (required from every caller except ingress; see `access-guard.ts`)
 
 ### Testing Requirements
 
