@@ -12,12 +12,18 @@ import {
  * the pack, runs the pure state machine (see lib/battery-charge-controller.ts),
  * and writes the Victron ESS max-charge-current register via an HA service call.
  *
- * Safety properties (mirroring ev-actuator-service.ts):
- *  - idempotent: only writes when the target level differs from the last command
- *  - fail-safe: NO write on uncertainty (HA error, missing/invalid voltage). The
- *    register holds its last value.
+ * Safety properties:
+ *  - lowering trusts the register, not our last command: reduce and emergency write on
+ *    every tick while the register reads above the target. Home Assistant answers 200
+ *    and does nothing for an entity that is unavailable, so a command given in that
+ *    state is not recorded as given.
+ *  - lowering works on partial data; raising needs a readable register and a plausible
+ *    voltage from every pack, except from a missing pack that was last seen low (so a
+ *    renamed sensor cannot hold the limit down for good).
+ *  - fail-safe: without any plausible voltage nothing is written.
  *  - clean startup: tick 1 seeds the command level from the observed register and
- *    writes nothing; tick 2+ apply normal idempotent writes.
+ *    writes nothing unless the voltage already asks for less current. Without a
+ *    readable register it waits, except at the emergency level: 0 A is sent anyway.
  *  - single owner: contention (observed register ≠ commanded) is detected and
  *    surfaced — catches the HA automation still running on the same register.
  *  - dry-run: logs the intended write without actuating.
@@ -31,6 +37,7 @@ export type ChargeControlStatus =
   | 'seeded'
   | 'ok'
   | 'dry_run'
+  | 'restore_blocked'
   | 'contention'
   | 'error';
 
@@ -41,6 +48,8 @@ export interface ChargeControlRecord {
   observedLevel: number | null;
   commandedLevel: number | null;
   targetLevel: number | null;
+  /** Packs without a plausible cell voltage on this tick, by name. */
+  missingPacks: string[];
   wrote: boolean;
   dryRun: boolean;
   contentionCount: number;
@@ -58,7 +67,7 @@ const CONTENTION_THRESHOLD = 3;
 
 // Physically plausible LiFePO4 cell-voltage band (V). A read outside this range is
 // a sensor fault (e.g. a glitched `0` would otherwise push the controller to RESTORE
-// charge current). Out-of-band reads are treated as "no voltage" → hold.
+// charge current). Such a pack counts as missing on this tick.
 const MIN_PLAUSIBLE_CELL_V = 1.5;
 const MAX_PLAUSIBLE_CELL_V = 4.5;
 
@@ -76,11 +85,17 @@ let lastCommandLevel: number | null = null;
 let lastChangeMs = 0;
 let contentionCount = 0;
 let lastWriteAtMs: number | null = null;
-let lastRecord: ChargeControlRecord = {
+// A level was sent while the register could not be read: it may or may not have arrived.
+let unconfirmedWrite = false;
+// Last plausible cell voltage per voltage entity; decides whether a missing pack blocks a raise.
+const lastPlausibleV = new Map<string, number>();
+
+const NEVER_RUN: ChargeControlRecord = {
   status: 'never_run', reason: 'controller has not run', maxCellVoltage: null,
-  observedLevel: null, commandedLevel: null, targetLevel: null, wrote: false,
+  observedLevel: null, commandedLevel: null, targetLevel: null, missingPacks: [], wrote: false,
   dryRun: true, contentionCount: 0, error: null, timestampMs: 0,
 };
+let lastRecord: ChargeControlRecord = NEVER_RUN;
 
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -97,19 +112,30 @@ function parseNum(state: string | undefined): number | null {
 function record(rec: Partial<ChargeControlRecord> & { status: ChargeControlStatus; reason: string; timestampMs: number }): ChargeControlRecord {
   lastRecord = {
     maxCellVoltage: null, observedLevel: null, commandedLevel: lastCommandLevel,
-    targetLevel: null, wrote: false, dryRun: activeSettings?.batteryChargeControl?.dryRun ?? true,
+    targetLevel: null, missingPacks: [], wrote: false, dryRun: activeSettings?.batteryChargeControl?.dryRun ?? true,
     contentionCount, error: null, ...rec,
   };
   return lastRecord;
 }
 
-/** Resolve the max-cell-voltage source entities: explicit override, else essConfig batteries. */
-function voltageEntities(settings: Settings, cfg: BatteryChargeControlConfig): string[] {
+interface VoltageSource {
+  entity: string;
+  /** What the status calls this pack. */
+  name: string;
+}
+
+/** Resolve the max-cell-voltage sources: explicit override, else essConfig batteries. */
+function voltageSources(settings: Settings, cfg: BatteryChargeControlConfig): VoltageSource[] {
   const explicit = (cfg.maxCellVoltageEntities ?? []).filter(e => e);
-  if (explicit.length > 0) return explicit;
+  if (explicit.length > 0) return explicit.map(entity => ({ entity, name: entity }));
   return (settings.essConfig?.batteries ?? [])
-    .map(b => b.maxCellVoltageEntity)
-    .filter((e): e is string => !!e);
+    .flatMap(b => (b.maxCellVoltageEntity ? [{ entity: b.maxCellVoltageEntity, name: b.name }] : []));
+}
+
+/** Why a missing pack blocks a raise, e.g. "B0 (last 3.550 V)". */
+function describeMissing({ entity, name }: VoltageSource): string {
+  const last = lastPlausibleV.get(entity);
+  return `${name} (${last === undefined ? 'never seen' : `last ${last.toFixed(3)} V`})`;
 }
 
 /** Resolve the charge-current write target: explicit override, else essConfig.system. */
@@ -133,11 +159,9 @@ export function resetBatteryChargeState(): void {
   lastChangeMs = 0;
   contentionCount = 0;
   lastWriteAtMs = null;
-  lastRecord = {
-    status: 'never_run', reason: 'controller has not run', maxCellVoltage: null,
-    observedLevel: null, commandedLevel: null, targetLevel: null, wrote: false,
-    dryRun: true, contentionCount: 0, error: null, timestampMs: 0,
-  };
+  unconfirmedWrite = false;
+  lastPlausibleV.clear();
+  lastRecord = NEVER_RUN;
 }
 
 /** Run one control tick. Never throws. `settingsOverride` is for tests; production uses activeSettings. */
@@ -149,44 +173,46 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
     return record({ status: 'disabled', reason: 'controller disabled', timestampMs: nowMs });
   }
 
-  const vEntities = voltageEntities(settings, cfg);
+  const sources = voltageSources(settings, cfg);
   const currentEntity = chargeCurrentEntity(settings, cfg);
-  if (vEntities.length === 0 || !currentEntity) {
+  if (sources.length === 0 || !currentEntity) {
     return record({ status: 'misconfigured', reason: 'no voltage source and/or charge-current entity configured', timestampMs: nowMs });
   }
 
-  // Read the live max cell voltage across all configured sources. Per-entity
-  // tolerant (allSettled): one dead/renamed entity must not blind the whole pack
-  // — we take the max over whatever resolved, and only hold if NONE did.
+  // The highest plausible cell voltage over all packs. Per-pack tolerant: a dead sensor or
+  // an impossible reading (0 V, 9 V) must not blind the controller to the other packs.
   let maxCellVoltage: number | null = null;
+  const missing: VoltageSource[] = [];
   const states = await Promise.allSettled(
-    vEntities.map(id => fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: id })),
+    sources.map(({ entity }) => fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: entity })),
   );
-  for (const s of states) {
-    if (s.status !== 'fulfilled') continue;
-    const v = parseNum(s.value.state);
-    if (v != null && (maxCellVoltage == null || v > maxCellVoltage)) maxCellVoltage = v;
+  for (const [i, s] of states.entries()) {
+    const v = s.status === 'fulfilled' ? parseNum(s.value.state) : null;
+    if (v === null || v < MIN_PLAUSIBLE_CELL_V || v > MAX_PLAUSIBLE_CELL_V) {
+      missing.push(sources[i]);
+      continue;
+    }
+    lastPlausibleV.set(sources[i].entity, v);
+    if (maxCellVoltage === null || v > maxCellVoltage) maxCellVoltage = v;
   }
-  if (maxCellVoltage == null) {
-    return record({ status: 'no_voltage', reason: 'no valid cell voltage → hold', timestampMs: nowMs });
-  }
-  // Reject physically implausible reads (sensor fault) — a glitched low value would
-  // otherwise drive the controller to RESTORE (raise) charge current. Hold instead.
-  if (maxCellVoltage < MIN_PLAUSIBLE_CELL_V || maxCellVoltage > MAX_PLAUSIBLE_CELL_V) {
-    return record({ status: 'no_voltage', reason: `implausible cell voltage ${maxCellVoltage}V → hold`, maxCellVoltage, timestampMs: nowMs });
+  const missingPacks = missing.map(({ name }) => name);
+  if (maxCellVoltage === null) {
+    return record({ status: 'no_voltage', reason: 'no valid cell voltage → hold', missingPacks, timestampMs: nowMs });
   }
 
-  // Read the observed register (for seeding + contention). Tolerate failure on
-  // later ticks; only a missing seed read forces a hold.
+  // Read the register. Null = not readable: a failed request, or an unavailable entity.
   let observedLevel: number | null = null;
+  let readError: string | null = null;
   try {
     const s = await fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: currentEntity });
     observedLevel = parseNum(s.state);
   } catch (err) {
-    if (lastCommandLevel === null) {
-      return record({ status: 'error', reason: 'charge-current read failed (cannot seed)', error: msg(err), maxCellVoltage, timestampMs: nowMs });
-    }
+    readError = msg(err);
   }
+  // A negative register is Victron's "no limit".
+  const observedA = observedLevel !== null && observedLevel < 0 ? Infinity : observedLevel;
+  const observedRung = observedA === null ? null : nearestLevel(cfg.currentLevels, observedA);
+  const seen = { maxCellVoltage, observedLevel, missingPacks, timestampMs: nowMs };
 
   // Clean startup: seed the command level from the observed register. Normally we
   // write nothing on the first tick — BUT never let the seed tick ignore an active
@@ -194,27 +220,38 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   // the decision path so the emergency/reduce write happens now, not a full interval
   // later (matters after every boot, settings save, or re-enable).
   if (lastCommandLevel === null) {
-    lastCommandLevel = nearestLevel(cfg.currentLevels, observedLevel ?? 0);
-    lastChangeMs = nowMs;
-    if (maxCellVoltage <= cfg.reduceVoltage) {
+    if (observedRung !== null) {
+      lastCommandLevel = observedRung;
+      lastChangeMs = nowMs;
+      if (maxCellVoltage <= cfg.reduceVoltage) {
+        return record({
+          ...seen, status: 'seeded', reason: 'boot seed — no write on first tick',
+          commandedLevel: lastCommandLevel, targetLevel: lastCommandLevel,
+        });
+      }
+    } else if (maxCellVoltage < cfg.emergencyVoltage) {
       return record({
-        status: 'seeded', reason: 'boot seed — no write on first tick',
-        maxCellVoltage, observedLevel, commandedLevel: lastCommandLevel, targetLevel: lastCommandLevel,
-        timestampMs: nowMs,
+        ...seen, status: 'error', error: readError,
+        reason: readError === null ? 'charge-current register unavailable (cannot seed) → hold' : 'charge-current read failed (cannot seed)',
       });
     }
-    // else: high voltage at seed time — proceed to the decision/write path below.
+  } else if (unconfirmedWrite && observedRung !== null && observedRung < lastCommandLevel) {
+    // The unconfirmed level did arrive: go on from there, or nothing would raise it again.
+    lastCommandLevel = observedRung;
+    lastChangeMs = nowMs;
   }
+  if (observedRung !== null) unconfirmedWrite = false;
 
   const dwellElapsed = (nowMs - lastChangeMs) >= cfg.stabilizationSeconds * 1000;
+  // Not seeded here means emergency with an unreadable register: assume no limit.
+  const currentLevel = lastCommandLevel ?? nearestLevel(cfg.currentLevels, Infinity);
   const decision: BatteryChargeDecision = decideBatteryChargeLevel(
-    { maxCellVoltage, currentLevel: lastCommandLevel, dwellElapsed },
+    { maxCellVoltage, currentLevel, dwellElapsed },
     cfg,
   );
 
   // Single-owner contention (live writes only — in dry-run the register never moves).
-  if (!cfg.dryRun && observedLevel != null) {
-    const observedRung = nearestLevel(cfg.currentLevels, observedLevel);
+  if (!cfg.dryRun && observedRung !== null) {
     if (observedRung !== lastCommandLevel) {
       contentionCount++;
       if (contentionCount >= CONTENTION_THRESHOLD) {
@@ -225,22 +262,48 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
     }
   }
 
-  if (!decision.changed) {
+  // Raising: only on a complete picture.
+  if (decision.level > currentLevel || decision.reason === 'restore_wait_dwell') {
+    const blocking = missing.filter(({ entity }) => (lastPlausibleV.get(entity) ?? Infinity) >= cfg.restoreVoltage);
+    if (blocking.length > 0) {
+      return record({
+        ...seen, status: 'restore_blocked', targetLevel: currentLevel,
+        reason: `restore held: no valid cell voltage from ${blocking.map(describeMissing).join(', ')}`,
+      });
+    }
+    if (observedA === null) {
+      return record({
+        ...seen, status: 'error', error: readError, targetLevel: currentLevel,
+        reason: 'restore held: charge-current register not readable',
+      });
+    }
+  }
+
+  // Lowering: the register decides, whatever was commanded before.
+  const write = decision.forced && !cfg.dryRun && observedA !== null
+    ? observedA > decision.level
+    : decision.changed || lastCommandLevel === null;
+
+  if (!write) {
+    if (decision.changed) {
+      // The register is already at or below the reduced level: go on from there.
+      lastCommandLevel = observedRung;
+      lastChangeMs = nowMs;
+    }
     return record({
-      status: contentionCount >= CONTENTION_THRESHOLD ? 'contention' : 'ok',
-      reason: decision.reason, maxCellVoltage, observedLevel,
-      commandedLevel: lastCommandLevel, targetLevel: decision.level, timestampMs: nowMs,
+      ...seen, status: contentionCount >= CONTENTION_THRESHOLD ? 'contention' : 'ok',
+      reason: decision.reason, commandedLevel: lastCommandLevel, targetLevel: decision.level,
     });
   }
 
   // Dry-run: advance the virtual state so dwell/hysteresis still progress, but don't write.
   if (cfg.dryRun) {
-    console.info(`[battery-charge-controller] dry-run: ${lastCommandLevel}A → ${decision.level}A (${decision.reason}, maxV=${maxCellVoltage})`);
+    console.info(`[battery-charge-controller] dry-run: ${currentLevel}A → ${decision.level}A (${decision.reason}, maxV=${maxCellVoltage})`);
     lastCommandLevel = decision.level;
     lastChangeMs = nowMs;
     return record({
-      status: 'dry_run', reason: decision.reason, maxCellVoltage, observedLevel,
-      commandedLevel: decision.level, targetLevel: decision.level, wrote: false, timestampMs: nowMs,
+      ...seen, status: 'dry_run', reason: decision.reason,
+      commandedLevel: decision.level, targetLevel: decision.level,
     });
   }
 
@@ -252,16 +315,22 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
       target: { entity_id: currentEntity }, data: { value: decision.level },
     });
   } catch (err) {
-    return record({ status: 'error', reason: `charge-current write failed (${decision.reason})`, error: msg(err), maxCellVoltage, observedLevel, targetLevel: decision.level, timestampMs: nowMs });
+    return record({ ...seen, status: 'error', reason: `charge-current write failed (${decision.reason})`, error: msg(err), targetLevel: decision.level });
+  }
+  if (observedA === null && (readError === null || lastCommandLevel === null)) {
+    // Accepted by Home Assistant, but not necessarily by the register: not a command given.
+    const reason = `register not readable: ${decision.level}A (${decision.reason}) sent, not confirmed → retry`;
+    if (!unconfirmedWrite) console.warn(`[battery-charge-controller] ${reason}`);
+    unconfirmedWrite = true;
+    return record({ ...seen, status: 'error', reason, error: readError, targetLevel: decision.level, wrote: true });
   }
   lastCommandLevel = decision.level;
   lastChangeMs = nowMs;
   lastWriteAtMs = nowMs;
   console.info(`[battery-charge-controller] set charge current → ${decision.level}A (${decision.reason}, maxV=${maxCellVoltage})`);
   return record({
-    status: contentionCount >= CONTENTION_THRESHOLD ? 'contention' : 'ok',
-    reason: decision.reason, maxCellVoltage, observedLevel,
-    commandedLevel: decision.level, targetLevel: decision.level, wrote: true, timestampMs: nowMs,
+    ...seen, status: contentionCount >= CONTENTION_THRESHOLD ? 'contention' : 'ok',
+    reason: decision.reason, commandedLevel: decision.level, targetLevel: decision.level, wrote: true,
   });
 }
 
@@ -272,7 +341,8 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
  * register) and that knows the register's rung — commanded, or seeded from the register
  * while it owned it (a seed may be a limit an earlier OptiVolt process wrote before a
  * restart) — when that rung is below the top. A controller that never got a reading
- * (lastCommandLevel null) writes nothing blind. Never throws.
+ * (lastCommandLevel null) writes nothing blind, unless it sent a level it could not
+ * confirm. Never throws.
  */
 async function releaseChargeLimit(previousSettings: Settings | null, edge: 'disabled' | 'dry-run'): Promise<void> {
   const prevCfg = previousSettings?.batteryChargeControl;
@@ -283,9 +353,9 @@ async function releaseChargeLimit(previousSettings: Settings | null, edge: 'disa
   const topLevel = Math.max(...levels);
   // A tick still running on the old settings could otherwise write a reduced rung after us.
   if (inFlightTick) await inFlightTick;
-  if (lastCommandLevel === null || lastCommandLevel >= topLevel) return;
+  if (!unconfirmedWrite && (lastCommandLevel === null || lastCommandLevel >= topLevel)) return;
 
-  const fromLevel = lastCommandLevel;
+  const fromLevel = unconfirmedWrite ? 'unconfirmed ' : `${lastCommandLevel}A `;
   try {
     await callHaService({
       haUrl: previousSettings.haUrl, haToken: previousSettings.haToken,
@@ -298,8 +368,9 @@ async function releaseChargeLimit(previousSettings: Settings | null, edge: 'disa
   }
   const nowMs = Date.now();
   lastCommandLevel = topLevel;
+  unconfirmedWrite = false;
   lastWriteAtMs = nowMs;
-  console.info(`[battery-charge-controller] ${edge}: charge current restored ${fromLevel}A → ${topLevel}A (top rung)`);
+  console.info(`[battery-charge-controller] ${edge}: charge current restored ${fromLevel}→ ${topLevel}A (top rung)`);
 }
 
 async function tickGuarded(): Promise<void> {
