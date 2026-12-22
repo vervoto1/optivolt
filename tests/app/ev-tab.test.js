@@ -259,19 +259,19 @@ describe('ev-tab.js', () => {
   });
 
   describe('updateEvPanel -- EV settings', () => {
-    it('reads targetSoc and resolves the departure deadline to an instant', () => {
+    it('reads targetSoc from the form and takes the deadline from the plan, not from the form', () => {
       const els = makeEls();
       els.evTargetSoc = { value: '80' };
-      // Legacy absolute datetime resolves to its own instant (day selector ignored).
-      els.evDepartureTime = { value: '2024-01-15T08:00:00Z' };
-      els.evDepartureDay = { value: 'tomorrow' };
-      updateEvPanel(els, [], {});
+      // The form holds an edit the plan on screen was not made for.
+      els.evDepartureTime = { value: '07:30' };
+      els.evDepartureDay = { value: 'today' };
+      updateEvPanel(els, [], {}, 15, null, '2024-01-15T08:00:00.000Z');
       expect(drawEvSocChartTab).toHaveBeenCalledWith(
         els.evSocChartTab,
         [],
         expect.objectContaining({
           targetSoc_percent: 80,
-          departureTime: new Date('2024-01-15T08:00:00Z').getTime(),
+          departureTime: '2024-01-15T08:00:00.000Z',
         })
       );
     });
@@ -279,7 +279,6 @@ describe('ev-tab.js', () => {
     it('handles null targetSoc (empty string)', () => {
       const els = makeEls();
       els.evTargetSoc = { value: '' };
-      els.evDepartureTime = { value: '' };
       updateEvPanel(els, [], {});
       expect(drawEvSocChartTab).toHaveBeenCalledWith(
         els.evSocChartTab,
@@ -458,8 +457,7 @@ describe('ev-tab.js', () => {
       ];
       const els = makeEls();
       els.evTargetSoc = { value: '80' };
-      els.evDepartureTime = { value: departure.toISOString() };
-      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 });
+      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15, null, departure.toISOString());
       expect(els.evScheduleTable.innerHTML).toContain('ready');
     });
 
@@ -483,15 +481,33 @@ describe('ev-tab.js', () => {
       const row = (i, extra = {}) => ({ timestampMs: t0 + i * 900_000, ev_soc_percent: 50 + i, ev_charge: 3000, ev_charge_mode: 'solar_grid', g2ev: 3000, ic: 12, ...extra });
       const rows = [row(0), row(1), row(2), row(3, { ev_target_soc_percent: 90 })];
       const els = makeEls();
-      // Departure resolves to row 0 (an elapsed deadline); the server pinned the target at the end.
-      els.evDepartureTime = { value: new Date(t0 - 3_600_000).toISOString() };
-      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 });
+      // The deadline is at row 1; the server pinned the target at the end.
+      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15, null, new Date(t0 + 900_000).toISOString());
       expect(els.evScheduleTable.innerHTML).not.toContain('>ready<');
 
       // A departure on the row right after the pinned one keeps its badge.
       const rows2 = [row(0), row(1, { ev_target_soc_percent: 90 }), row(2)];
-      els.evDepartureTime = { value: new Date(t0 + 2 * 900_000).toISOString() };
-      updateEvPanel(els, rows2, { evChargeTotal_kWh: 2 });
+      updateEvPanel(els, rows2, { evChargeTotal_kWh: 2 }, 15, null, new Date(t0 + 2 * 900_000).toISOString());
+      expect(els.evScheduleTable.innerHTML).toContain('>ready<');
+    });
+
+    it('drops the ready badge while the charge for the last deadline is still being finished', () => {
+      const t0 = Date.now();
+      const row = (i, extra = {}) => ({ timestampMs: t0 + i * 900_000, ev_soc_percent: 50 + i, ev_charge: 3000, ev_charge_mode: 'solar_grid', g2ev: 3000, ic: 12, ...extra });
+      // Due as soon as possible (row 1); the next deadline is at row 4.
+      const rows = [row(0), row(1, { ev_target_soc_percent: 80 }), row(2), row(3), row(4)];
+      const els = makeEls();
+      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15, null, new Date(t0 + 4 * 900_000).toISOString());
+      expect(els.evScheduleTable.innerHTML).not.toContain('>ready<');
+      expect(els.evScheduleTable.innerHTML).toContain('80%');
+    });
+
+    it('shows the ready badge for a deadline inside the running slot', () => {
+      const t0 = Date.now();
+      const row = (i, extra = {}) => ({ timestampMs: t0 + i * 900_000, ev_soc_percent: 50 + i, ev_charge: 3000, ev_charge_mode: 'solar_grid', g2ev: 3000, ic: 12, ...extra });
+      const rows = [row(0, { ev_target_soc_percent: 80 }), row(1), row(2)];
+      const els = makeEls();
+      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15, null, new Date(t0 + 10 * 60_000).toISOString());
       expect(els.evScheduleTable.innerHTML).toContain('>ready<');
     });
 
@@ -502,20 +518,17 @@ describe('ev-tab.js', () => {
       // the first row at or after the deadline is row 5 (t0 + 75 min).
       const rows = [0, 1, 2, 3, 4, 5, 6].map(i => row(i, i === 3 ? { ev_target_soc_percent: 90 } : {}));
       const els = makeEls();
-      els.evDepartureTime = { value: new Date(t0 + 70 * 60_000).toISOString() };
-      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15);
+      updateEvPanel(els, rows, { evChargeTotal_kWh: 2 }, 15, null, new Date(t0 + 70 * 60_000).toISOString());
       expect(els.evScheduleTable.innerHTML).toContain('>ready<');
 
       // Hourly slots with a :15 deadline: pinned row 0 (ends t0 + 60), ready on row 2.
       const hourly = (i, extra = {}) => ({ ...row(0, extra), timestampMs: t0 + i * 3_600_000 });
       const rowsH = [hourly(0, { ev_target_soc_percent: 90 }), hourly(1), hourly(2)];
-      els.evDepartureTime = { value: new Date(t0 + 75 * 60_000).toISOString() };
-      updateEvPanel(els, rowsH, { evChargeTotal_kWh: 2 }, 60);
+      updateEvPanel(els, rowsH, { evChargeTotal_kWh: 2 }, 60, null, new Date(t0 + 75 * 60_000).toISOString());
       expect(els.evScheduleTable.innerHTML).toContain('>ready<');
 
       // A deadline a full step past what the pinned row allows is not the one the plan used.
-      els.evDepartureTime = { value: new Date(t0 + 120 * 60_000).toISOString() };
-      updateEvPanel(els, rowsH, { evChargeTotal_kWh: 2 }, 60);
+      updateEvPanel(els, rowsH, { evChargeTotal_kWh: 2 }, 60, null, new Date(t0 + 120 * 60_000).toISOString());
       expect(els.evScheduleTable.innerHTML).not.toContain('>ready<');
     });
 

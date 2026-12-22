@@ -25,7 +25,7 @@ export function renderTable({ rows, cfg, targets, showKwh, showDess = false, reb
   const W2kWh = (x) => (Number(x) || 0) * h / 1000;
 
   // Highlight the row the plan's EV target is pinned to; without one, the
-  // first row at or after the browser-side departure time.
+  // first row at or after the plan's "ready by" deadline.
   const pinnedTarget = findEvTargetRow(rows);
   const departureMs = evSettings?.departureTime ? new Date(evSettings.departureTime).getTime() : null;
   const departureIdx = pinnedTarget
