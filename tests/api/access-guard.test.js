@@ -14,6 +14,7 @@ const LAN = '192.168.1.50';
 const NO_TOKEN_HINT = /api_token/;
 
 let app;
+let accessGuard;
 let accessWarning;
 let dataDir;
 let server;
@@ -51,7 +52,7 @@ beforeAll(async () => {
   dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'optivolt-access-'));
   process.env.DATA_DIR = dataDir; // several stores read it when they are imported
   app = (await import('../../api/app.ts')).default;
-  ({ accessWarning } = await import('../../api/access-guard.ts'));
+  ({ accessGuard, accessWarning } = await import('../../api/access-guard.ts'));
   server = http.createServer(app);
   server.on('connection', (socket) => {
     if (peer !== null) Object.defineProperty(socket, 'remoteAddress', { value: peer.address });
@@ -149,11 +150,26 @@ describe('add-on with a token', () => {
   it('covers the static page, every API route, unknown paths and undecodable ones alike', async () => {
     for (const url of ['/', '/index.html', '/main.js', '/vendor/tailwind.css', '/settings', '/data', '/calculate/last',
       '/predictions/config', '/plan-accuracy', '/ha/entity/sensor.x', '/ev/current', '/ess/state', '/shore-optimizer/status',
-      '/battery', '/vrm', '/timezone', '/no-such-path', '/%E0%A4%A']) {
+      '/battery', '/vrm', '/timezone', '/status', '/no-such-path', '/%E0%A4%A']) {
       expectRefused(await request(url));
     }
     for (const method of ['OPTIONS', 'PUT', 'PATCH', 'DELETE']) expectRefused(await request('/settings', { method }));
     expect((await request('/settings', { method: 'HEAD' })).status).toBe(401);
+  });
+
+  // So a router or route added later is behind it too, without being listed above.
+  it('is the first thing in the app, before the body parser and every route', () => {
+    expect(app.router.stack[0].handle).toBe(accessGuard);
+  });
+
+  it('answers GET /status, with the last error and the alarm, only to who may use the API', async () => {
+    from(LAN);
+    expectRefused(await request('/status'));
+    const allowed = await request('/status', { headers: { authorization: bearer(TOKEN) } });
+    expect(allowed.status).toBe(200);
+    expect(JSON.parse(allowed.text)).toHaveProperty('lastPlanAtMs');
+    from(INGRESS);
+    expect((await request('/status')).status).toBe(200);
   });
 
   it('accepts the token as Bearer, from any address', async () => {
