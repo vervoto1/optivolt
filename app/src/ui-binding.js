@@ -54,6 +54,7 @@ export function getElements() {
     tableKwh: $("#table-kwh"),
     tableUnit: $("#table-unit"),
     status: $("#status"),
+    saveStatus: $("#save-status"),
 
     // summary fields
     sumLoad: $("#sum-load-kwh"),
