@@ -128,3 +128,34 @@ export function decideBatteryChargeLevel(
   // Inside the hysteresis band: hold.
   return make(idx, 'hold', false);
 }
+
+/** Wait before a command that the register did not follow is sent again: 5 s, 10 s, 20 s ... 1 h. */
+export function repeatAfterMs(sent: number): number {
+  return Math.min(5000 * 2 ** (sent - 1), 3_600_000);
+}
+
+/** Our last command, while it is a raise that the register has not been seen to follow. */
+export interface OpenRaise {
+  /** Rung the raise started from (A). */
+  fromLevel: number;
+  /** What the register read just before the raise (A). */
+  registerA: number;
+  /** When Home Assistant saw the register change last, as of that reading. */
+  changedAt: string | undefined;
+  /** How many times this raise was sent. */
+  sent: number;
+  /** It is certain that the raise did not arrive. */
+  lost: boolean;
+}
+
+/**
+ * Judge an open raise by a later reading of the register. Returns null once it is not ours to
+ * repeat: the register followed, somebody set another value, or it changed and came back to
+ * the old value unseen. In that last case the raise may have arrived and been lowered by
+ * another owner, which must not be undone. A register that did not move at all lost the raise.
+ */
+export function checkRaise(raise: OpenRaise, registerA: number, changedAt: string | undefined): OpenRaise | null {
+  if (registerA !== raise.registerA) return null;
+  if (changedAt === raise.changedAt) raise.lost = true;
+  return raise.lost ? raise : null;
+}

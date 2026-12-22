@@ -1,5 +1,7 @@
 // Whole situations instead of single ticks: the real shore optimizer and charge limiter
 // against a simple model of the house. Set SIM_REPORT=1 to print the numbers.
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFakeGx, shoreSettings, LIMIT_PATH, MPPT_PATH, POWER_PATH } from '../helpers/fake-gx.js';
 
@@ -24,12 +26,15 @@ vi.mock('../../../api/services/ha-client.ts', () => ({
 const report = (...line) => { if (process.env.SIM_REPORT) process.stdout.write(`${line.join(' ')}\n`); };
 
 beforeEach(() => {
+  // The charge limiter removes an old record at its first start; not one in the checkout.
+  vi.stubEnv('DATA_DIR', path.join(os.tmpdir(), 'limits-simulation-no-such-directory'));
   vi.useFakeTimers();
   for (const level of ['debug', 'info', 'log', 'warn', 'error']) vi.spyOn(console, level).mockImplementation(() => {});
   vi.resetModules();
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });

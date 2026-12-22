@@ -73,7 +73,9 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     stopEvActuator();
     startEvActuator(mergedSettings);
     stopBatteryChargeController();
-    startBatteryChargeController(mergedSettings);
+    // Waits for the record of a current that is still limited, so that a restart right after
+    // this answer cannot lose it.
+    await startBatteryChargeController(mergedSettings);
     stopBalanceTuner();
     startBalanceTuner(mergedSettings);
     stopPredictionAutoSelect();

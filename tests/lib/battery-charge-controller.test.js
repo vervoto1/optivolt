@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
+  checkRaise,
   decideBatteryChargeLevel,
   nearestLevelIndex,
   nearestLevel,
+  repeatAfterMs,
 } from '../../lib/battery-charge-controller.ts';
 
 const policy = {
@@ -109,5 +111,28 @@ describe('decideBatteryChargeLevel — defensive', () => {
       { ...policy, currentLevels: [] },
     );
     expect(d.level).toBe(0);
+  });
+});
+
+describe('repeatAfterMs', () => {
+  it('doubles from 5 seconds to an hour, and stays there', () => {
+    expect([1, 2, 3, 4].map(repeatAfterMs)).toEqual([5000, 10_000, 20_000, 40_000]);
+    expect([10, 11, 100, 5000].map(repeatAfterMs)).toEqual([2_560_000, 3_600_000, 3_600_000, 3_600_000]);
+  });
+});
+
+describe('checkRaise', () => {
+  const raise = (over = {}) => ({ fromLevel: 180, registerA: 180, changedAt: 't0', sent: 1, lost: false, ...over });
+
+  it.each([
+    ['the register followed', raise(), 400, 't1', null],
+    ['somebody set another value', raise(), 100, 't1', null],
+    ['somebody set another value after it was lost', raise({ lost: true }), 100, 't1', null],
+    ['it changed and came back unseen', raise(), 180, 't1', null],
+    ['it never moved', raise(), 180, 't0', raise({ lost: true })],
+    ['it is back from an outage after it was lost', raise({ lost: true }), 180, 't1', raise({ lost: true })],
+    ['Home Assistant does not say when it changed', raise({ changedAt: undefined }), 180, undefined, raise({ changedAt: undefined, lost: true })],
+  ])('%s', (_name, open, registerA, changedAt, expected) => {
+    expect(checkRaise(open, registerA, changedAt)).toEqual(expected);
   });
 });

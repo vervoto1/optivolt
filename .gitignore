@@ -9,6 +9,7 @@ coverage/
 .omc/
 data/plan-history.json
 data/plan-status.json
+data/battery-charge-release.json
 .superpowers/
 docs/superpowers/
 .codex
