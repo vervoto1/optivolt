@@ -16,6 +16,15 @@ import type { SettingsPatch } from '../services/settings-schema.ts';
 
 const router = express.Router();
 
+/** A disk that hangs must not hold up the answer for longer. */
+const RECORD_WAIT_MS = 1000;
+
+async function atMost(ms: number, work: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([work, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]);
+  clearTimeout(timer);
+}
+
 router.get('/', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const settings = await loadSettings();
@@ -73,13 +82,15 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     stopEvActuator();
     startEvActuator(mergedSettings);
     stopBatteryChargeController();
-    // Waits for the record of a current that is still limited, so that a restart right after
-    // this answer cannot lose it.
-    await startBatteryChargeController(mergedSettings);
+    const recordSaved = startBatteryChargeController(mergedSettings);
     stopBalanceTuner();
     startBalanceTuner(mergedSettings);
     stopPredictionAutoSelect();
     startPredictionAutoSelect(mergedSettings);
+
+    // The record of a charge current that is still limited: once it is on disk, a restart right
+    // after this answer cannot lose it.
+    await atMost(RECORD_WAIT_MS, recordSaved);
 
     res.json({ message: 'Settings saved successfully.', settings: sanitizeSettingsResponse(mergedSettings) });
   } catch (error) {
