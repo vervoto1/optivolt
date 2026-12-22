@@ -46,7 +46,7 @@ Home Assistant add-on packaging for OptiVolt. Contains the Dockerfile, add-on ma
 ### Common Patterns
 
 - s6-overlay manages process lifecycle (run script starts Node, finish script triggers restart)
-- HA ingress proxies port 3000; direct access on port 3070
+- HA ingress proxies port 3000; direct access needs `api_token`, and no port is mapped by default
 - Persistent data stored in `/data` (mapped by HA)
 
 ## Dependencies

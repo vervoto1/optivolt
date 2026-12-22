@@ -22,6 +22,14 @@ export MQTT_PASSWORD="$(bashio::config 'mqtt_password')"
 export MQTT_TLS="$(bashio::config 'mqtt_tls')"
 export MQTT_TLS_INSECURE="$(bashio::config 'mqtt_tls_insecure')"
 
+# Optional. bashio::config prints the word "null" for an option that is not set,
+# which would become a valid password; without a token the server refuses every
+# direct request.
+export API_TOKEN=""
+if bashio::config.has_value 'api_token'; then
+  API_TOKEN="$(bashio::config 'api_token')"
+fi
+
 if [ -z "${VRM_INSTALLATION_ID}" ] || [ -z "${VRM_TOKEN}" ]; then
   bashio::log.warning "VRM credentials not set. VRM endpoints will return 400 (Bad Request) until configured."
 fi
