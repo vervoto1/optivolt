@@ -6,7 +6,9 @@
  * guarantees the exit. Order matters:
  *  1. stop the timers, so no new hardware write starts;
  *  2. restore PV curtailment (bounded; an unconfirmed restore stays persisted and is
- *     reconciled at the next boot);
+ *     reconciled at the next boot) and, at the same time and within the same bound, give
+ *     back a grid input limit the shore optimizer lowered (a failure is covered by the
+ *     first ticks of the next start);
  *  3. close the MQTT client (bounded; force-ended on timeout). The graceful close
  *     flushes the QoS-0 writes still corked in the socket: exiting right after an
  *     awaited publish would otherwise drop the PV restore.
@@ -19,6 +21,7 @@ export const SHUTDOWN_DEADLINE_MS = 2500;
 export interface ShutdownDeps {
   stopTimers: () => void;
   restorePv: (timeoutMs: number) => Promise<void>;
+  releaseShoreLimit: (timeoutMs: number) => Promise<void>;
   closeMqtt: (timeoutMs: number) => Promise<void>;
   exit: (code: number) => void;
   deadlineMs?: number;
@@ -26,9 +29,19 @@ export interface ShutdownDeps {
   mqttCloseTimeoutMs?: number;
 }
 
+/** Run one step now; a failure is logged and never stops the shutdown. */
+async function attempt(label: string, step: () => Promise<void>): Promise<void> {
+  try {
+    await step();
+  } catch (err) {
+    console.warn(`[shutdown] ${label} failed:`, (err as Error).message);
+  }
+}
+
 export function createShutdown({
   stopTimers,
   restorePv,
+  releaseShoreLimit,
   closeMqtt,
   exit,
   deadlineMs = SHUTDOWN_DEADLINE_MS,
@@ -50,16 +63,12 @@ export function createShutdown({
     } catch (err) {
       console.warn('[shutdown] stopping timers failed:', (err as Error).message);
     }
-    try {
-      await restorePv(restoreTimeoutMs);
-    } catch (err) {
-      console.warn('[shutdown] PV restore failed:', (err as Error).message);
-    }
-    try {
-      await closeMqtt(mqttCloseTimeoutMs);
-    } catch (err) {
-      console.warn('[shutdown] MQTT close failed:', (err as Error).message);
-    }
+    // The PV restore is started first and waits for nothing.
+    await Promise.all([
+      attempt('PV restore', () => restorePv(restoreTimeoutMs)),
+      attempt('grid limit release', () => releaseShoreLimit(restoreTimeoutMs)),
+    ]);
+    await attempt('MQTT close', () => closeMqtt(mqttCloseTimeoutMs));
     clearTimeout(hardStop);
     exit(0);
   }

@@ -98,6 +98,8 @@ const SETTINGS_FIELDS = {
     writeToVictron: els.autoCalcWriteVictron?.checked ?? true,
   }),
 
+  planAlarmNotifyService: (els) => (els.planAlarmNotifyService?.value ?? '').trim(),
+
   // DESS Price Refresh — always send complete object (shallow merge safe)
   dessPriceRefresh: (els) => ({
     enabled: els.dessRefreshEnabled?.checked ?? false,
@@ -420,6 +422,7 @@ export function hydrateUI(els, obj = {}) {
   if (els.autoCalcInterval) els.autoCalcInterval.value = obj.autoCalculate?.intervalMinutes ?? 15;
   if (els.autoCalcUpdateData) els.autoCalcUpdateData.checked = obj.autoCalculate?.updateData ?? true;
   if (els.autoCalcWriteVictron) els.autoCalcWriteVictron.checked = obj.autoCalculate?.writeToVictron ?? true;
+  setIfDef(els.planAlarmNotifyService, obj.planAlarmNotifyService);
   // DESS Price Refresh
   if (els.dessRefreshEnabled) els.dessRefreshEnabled.checked = obj.dessPriceRefresh?.enabled ?? false;
   if (els.dessRefreshTime) els.dessRefreshTime.value = obj.dessPriceRefresh?.time ?? '23:00';

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 
 import { HttpError, toHttpError } from './http-errors.ts';
+import { accessGuard } from './access-guard.ts';
 import calculateRouter from './routes/calculate.ts';
 import settingsRouter from './routes/settings.ts';
 import dataRouter from './routes/data.ts';
@@ -17,6 +18,7 @@ import shoreOptimizerRouter from './routes/shore-optimizer.ts';
 import batteryRouter from './routes/battery.ts';
 import { getAutoCalculateHealth } from './services/auto-calculate.ts';
 import { getPlanWriteChainHealth } from './services/planner-service.ts';
+import { getPlanStatus } from './services/plan-status.ts';
 
 // A plan/write run pending this long is wedged on an await that never settles.
 export const PLAN_WRITE_STUCK_MS = 10 * 60_000;
@@ -27,6 +29,8 @@ app.disable('x-powered-by');
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const staticDir = join(__dirname, '../app');
 
+// Before express.json(): the body of a refused request must never be parsed.
+app.use(accessGuard);
 app.use(express.json({ limit: '1mb' }));
 
 app.use('/calculate', calculateRouter);
@@ -60,6 +64,12 @@ app.get('/health', (_req: Request, res: Response) => {
     return;
   }
   res.json({ message: 'Optivolt API is running.' });
+});
+
+// How planning is doing: last plan, last schedule write, schedule end, last error and
+// alarm. Always 200: unlike /health, nothing may restart the add-on because of it.
+app.get('/status', (_req: Request, res: Response) => {
+  res.json(getPlanStatus());
 });
 
 // The zone the server plans in (EV departure, price days, DESS price refresh).

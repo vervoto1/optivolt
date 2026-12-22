@@ -32,3 +32,8 @@ configuration:
     name: MQTT TLS Insecure
     description: >
       Skip TLS certificate verification. Enable this if your MQTT broker uses a self-signed certificate.
+  api_token:
+    name: API token
+    description: >
+      Password for direct access to the API and the web page, outside Home Assistant's own panel. Use a long random
+      value. Without it every direct request is refused; the panel in the sidebar works either way.

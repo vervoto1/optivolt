@@ -1,12 +1,14 @@
 import app from './app.ts';
+import { accessWarning } from './access-guard.ts';
 import { startAutoCalculate, stopAutoCalculate } from './services/auto-calculate.ts';
 import { startDessPriceRefresh, stopDessPriceRefresh } from './services/dess-price-refresh.ts';
 import { reconcilePvCurtailmentAtBoot, startPvCurtailment, stopPvCurtailment } from './services/pv-curtailment.ts';
-import { startShoreOptimizer, stopShoreOptimizer } from './services/shore-optimizer.ts';
+import { releaseShoreLimitOnShutdown, startShoreOptimizer, stopShoreOptimizer } from './services/shore-optimizer.ts';
 import { startEvActuator, stopEvActuator } from './services/ev-actuator-service.ts';
 import { startBatteryChargeController, stopBatteryChargeController } from './services/battery-charge-controller.ts';
 import { startBalanceTuner, stopBalanceTuner } from './services/balance-tuner.ts';
 import { startPredictionAutoSelect, stopPredictionAutoSelect } from './services/prediction-auto-select.ts';
+import { startPlanAlarm, stopPlanAlarm } from './services/plan-alarm.ts';
 import { shutdownVictronClient } from './services/mqtt-service.ts';
 import { loadSettings } from './services/settings-store.ts';
 import { resolveDataDir, sweepTempFiles } from './services/json-store.ts';
@@ -25,8 +27,10 @@ const shutdown = createShutdown({
     stopBatteryChargeController();
     stopBalanceTuner();
     stopPredictionAutoSelect();
+    stopPlanAlarm();
   },
   restorePv: (restoreTimeoutMs) => stopPvCurtailment({ restoreTimeoutMs }),
+  releaseShoreLimit: (timeoutMs) => releaseShoreLimitOnShutdown({ timeoutMs }),
   closeMqtt: (timeoutMs) => shutdownVictronClient({ timeoutMs }),
   exit: (code) => process.exit(code),
 });
@@ -36,9 +40,15 @@ process.on('SIGINT', () => { void shutdown('SIGINT'); });
 const server = app.listen(port, host, () => {
   console.log(`Server listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   console.log(`Node version: ${process.version}`);
+  const warning = accessWarning();
+  if (warning) console.warn(warning);
 
   // Temp files left by a write that a hard kill interrupted (non-blocking).
   void sweepTempFiles(resolveDataDir());
+
+  // On its own, so that it also warns when the settings below cannot be read and
+  // planning never starts. It reads the settings itself, at every check.
+  startPlanAlarm();
 
   // Start timers (non-blocking)
   loadSettings()

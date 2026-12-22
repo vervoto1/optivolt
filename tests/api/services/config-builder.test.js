@@ -1662,6 +1662,23 @@ describe('buildSolverConfigFromSettings — EV config', () => {
     expect(cfg.ev.evDepartureSlot).toBe(4); // 1 h / 15 min
   });
 
+  it('gives an unfinished charge exactly the slots it needs, so none of them can be skipped', () => {
+    const finish = (settings, soc_percent) => {
+      const cfg = buildSolverConfigFromSettings(
+        { ...evSettings, ...settings }, makeData(), NOW_MS, { pluggedIn: true, soc_percent, deadlineMs: NOW_MS + 6 * 3_600_000, finishCharge: true },
+      );
+      return { slots: cfg.ev.evDepartureSlot, T: cfg.load_W.length };
+    };
+    // 920 Wh per slot at 16 A, one phase: 3 % of 60 kWh is 1.96 slots.
+    expect(finish({}, 77).slots).toBe(2);
+    expect(finish({}, 79.9).slots).toBe(1);
+    // 23 % of 57.5 kWh at 25 A and 92 % is 10 slots exactly, 10.000000000000002 in floats.
+    expect(finish({ evMaxChargeCurrent_A: 25, evBatteryCapacity_kWh: 57.5, evChargeEfficiency_percent: 92 }, 57).slots).toBe(10);
+    // More than the horizon holds: due at its end, not past it (that would set no target at all).
+    const { slots, T } = finish({ evMaxChargeCurrent_A: 6 }, 0);
+    expect(slots).toBe(T);
+  });
+
   it('sets evStartSlot when an earliest-start time falls inside the window', () => {
     // evStartTime 30 min after now → ceil(30min / 15min) = slot 2.
     const startTime = new Date(NOW_MS + 30 * 60_000).toISOString();

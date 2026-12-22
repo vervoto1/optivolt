@@ -1,7 +1,7 @@
 import { SOLUTION_COLORS, toRGBA, drawEvPowerChart, drawEvSocChartTab } from "./charts.js";
 import { formatKWh, updateStackedBarContainer } from "./state.js";
 import { fetchEvStatus, fetchEvOverride, setEvOverride } from "./api/api.js";
-import { resolveDepartureMs, effectiveTargetSoc, findEvTargetRow } from "./utils.js";
+import { effectiveTargetSoc, findEvTargetRow } from "./utils.js";
 import { fmtZonedDDMM, fmtZonedHHMM, fmtZonedWeekday, isZonedMidnight } from "./time-zone.js";
 
 // Live decision badge styling per effective mode (overrides + plan).
@@ -107,7 +107,8 @@ export async function updateEvModeBadge(els) {
   }
 }
 
-export function updateEvPanel(els, rows, summary, stepSize_m = 15, preview = null) {
+// readyBy: the "ready by" deadline the server made this plan for (ISO), or null.
+export function updateEvPanel(els, rows, summary, stepSize_m = 15, preview = null, readyBy = null) {
   // Live effective decision badge (fire-and-forget; tolerant of no plan / no HA).
   void updateEvModeBadge(els);
 
@@ -141,7 +142,7 @@ export function updateEvPanel(els, rows, summary, stepSize_m = 15, preview = nul
 
   const evSettings = {
     targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, els.evTargetSoc?.value),
-    departureTime: resolveDepartureMs(els.evDepartureTime?.value, els.evDepartureDay?.value),
+    departureTime: readyBy,
   };
 
   const h = Math.max(0.000001, stepSize_m / 60);
@@ -256,7 +257,7 @@ function renderEvTable(evRows, tableEl, stepSize_m = 15, evSettings = {}) {
   };
 
   // Target value and row: as pinned on the plan rows by the server when
-  // present, else the browser-side settings at the departure row.
+  // present, else the browser-side target setting at the departure row.
   const pinnedTarget = findEvTargetRow(evRows);
   const departureMs = evSettings.departureTime ? new Date(evSettings.departureTime).getTime() : null;
   let departureIdx = departureMs != null
@@ -265,13 +266,14 @@ function renderEvTable(evRows, tableEl, stepSize_m = 15, evSettings = {}) {
   // The "ready" badge marks the user's departure row. The server floors the
   // deadline to a slot boundary and pins the target on the slot ending there,
   // so a deadline it honoured lies within one step after the pinned row's
-  // end (on or off a boundary). Any other deadline (an elapsed "today" one
-  // the server moved to the end of the horizon) is not where the plan is
-  // ready, so its badge is dropped.
+  // end (on or off a boundary), or inside that row when it is the running
+  // slot. Any other deadline (the next one, while a charge for the last one
+  // is still being finished) is not where the plan is ready, so its badge is
+  // dropped.
   if (pinnedTarget && departureIdx >= 0) {
     const step_ms = stepSize_m * 60_000;
-    const pinnedEndMs = evRows[pinnedTarget.idx].timestampMs + step_ms;
-    if (!(departureMs >= pinnedEndMs && departureMs < pinnedEndMs + step_ms)) {
+    const pinnedStartMs = evRows[pinnedTarget.idx].timestampMs;
+    if (!(departureMs > pinnedStartMs && departureMs < pinnedStartMs + 2 * step_ms)) {
       departureIdx = -1;
     }
   }

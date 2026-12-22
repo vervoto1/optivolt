@@ -54,6 +54,7 @@ export function getElements() {
     tableKwh: $("#table-kwh"),
     tableUnit: $("#table-unit"),
     status: $("#status"),
+    saveStatus: $("#save-status"),
 
     // summary fields
     sumLoad: $("#sum-load-kwh"),
@@ -123,6 +124,7 @@ export function getElements() {
     autoCalcInterval: document.getElementById('auto-calc-interval'),
     autoCalcUpdateData: document.getElementById('auto-calc-update-data'),
     autoCalcWriteVictron: document.getElementById('auto-calc-write-victron'),
+    planAlarmNotifyService: document.getElementById('plan-alarm-notify-service'),
 
     // DESS Price Refresh
     dessRefreshEnabled: document.getElementById('dess-refresh-enabled'),

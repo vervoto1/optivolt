@@ -38,6 +38,18 @@ describe('Settings route integration', () => {
     await fs.writeFile(path.join(tempDir, 'settings.json'), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
   }
 
+  it('POST /settings stores a valid alarm notify service and refuses a bad one without touching the file', async () => {
+    expect((await get(settingsRouter, '/')).body.planAlarmNotifyService).toBe('');
+    const saved = await post(settingsRouter, '/', { planAlarmNotifyService: 'mobile_app_phone' });
+    expect(saved.status).toBe(200);
+    expect(saved.body.settings.planAlarmNotifyService).toBe('notify.mobile_app_phone');
+
+    const refused = await post(settingsRouter, '/', { planAlarmNotifyService: 'light.turn_on' });
+    expect(refused.status).toBe(400);
+    expect(refused.body.message ?? refused.body.error).toContain('planAlarmNotifyService must be empty or a notify service');
+    expect((await get(settingsRouter, '/')).body.planAlarmNotifyService).toBe('notify.mobile_app_phone');
+  });
+
   it('GET /settings redacts haToken from persisted settings', async () => {
     await writeSettings({
       haUrl: 'ws://homeassistant.local:8123/api/websocket',
@@ -137,6 +149,40 @@ describe('Settings route integration', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('evMinChargeCurrent_A (20) must not be above evMaxChargeCurrent_A (16)');
+  });
+
+  it('POST /settings refuses a limiter voltage typo, persists nothing and restarts nothing', async () => {
+    const limiter = {
+      enabled: true, dryRun: false, controlIntervalSeconds: 10,
+      emergencyVoltage: 3.64, reduceVoltage: 3.5, restoreVoltage: 3.4,
+      stabilizationSeconds: 30, currentLevels: [400, 180, 50, 0],
+    };
+    await writeSettings({ batteryChargeControl: limiter });
+    const before = await fs.readFile(path.join(tempDir, 'settings.json'), 'utf8');
+
+    const res = await post(settingsRouter, '/', { batteryChargeControl: { ...limiter, reduceVoltage: 35 } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('batteryChargeControl.reduceVoltage (35) must be between 2.5 and 3.65 V');
+    expect(await fs.readFile(path.join(tempDir, 'settings.json'), 'utf8')).toBe(before);
+    expect(startAutoCalculate).not.toHaveBeenCalled();
+  });
+
+  it('GET /settings still loads stored limits that a save would refuse', async () => {
+    await writeSettings({
+      batteryChargeControl: {
+        enabled: true, dryRun: false, controlIntervalSeconds: 10,
+        emergencyVoltage: 0, reduceVoltage: 35, restoreVoltage: 3.4,
+        stabilizationSeconds: 30, currentLevels: [400, 0],
+      },
+      shoreOptimizer: { minShoreA: 90, maxShoreA: 5 },
+    });
+
+    const res = await get(settingsRouter, '/');
+
+    expect(res.status).toBe(200);
+    expect(res.body.batteryChargeControl).toMatchObject({ restoreVoltage: 2.5, reduceVoltage: 3.4, emergencyVoltage: 3.65 });
+    expect(res.body.shoreOptimizer).toMatchObject({ minShoreA: 5, maxShoreA: 25 });
   });
 
   it('GET /settings still loads a stored inverted pair, repaired', async () => {

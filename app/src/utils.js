@@ -23,28 +23,6 @@ export function fromDatetimeLocal(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-// Resolve a "ready by" time-of-day ("HH:MM") + today/tomorrow selector to an
-// absolute epoch-ms instant relative to `now`, mirroring the backend resolver
-// (api/services/ev-departure.ts) so chart/table markers line up with the plan.
-// Empty/invalid → null. A legacy absolute datetime is still parsed as-is.
-export function resolveDepartureMs(timeStr, day, now = Date.now()) {
-  const s = (timeStr ?? '').trim();
-  if (!s) return null;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(s);
-  if (m) {
-    const h = Number(m[1]);
-    const min = Number(m[2]);
-    if (h > 23 || min > 59) return null;
-    // Wall clock in the display (server) zone, so the marker matches the plan
-    // even when the browser runs in another zone.
-    const today = zonedParts(now);
-    const dayOffset = day === 'tomorrow' ? 1 : 0;
-    return zonedWallTimeToMs(today.year, today.month, today.day + dayOffset, h, min);
-  }
-  const ms = new Date(s).getTime();
-  return Number.isFinite(ms) ? ms : null;
-}
-
 // Effective EV target SoC for display, mirroring the backend resolver
 // (api/services/ev-target-soc.ts): the live `evTargetSocEntity` state wins over
 // the static Target SoC field whenever it is usable, so the chart's target line

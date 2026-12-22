@@ -27,7 +27,7 @@ function setupController() {
   const summary = { netGridCost_cents: 12.5 };
   const els = {
     cap: input('9000'),
-    evDepartureTime: input('2026-05-01T18:30'),
+    evDepartureTime: input('07:00'),
     evEnabled: checkbox(true),
     evTargetSoc: input('80'),
     flows: document.createElement('canvas'),
@@ -54,6 +54,7 @@ function setupController() {
     fetchLastPlan: vi.fn(),
     renderTable: vi.fn(),
     requestRemoteSolve: vi.fn().mockResolvedValue({
+      evReadyBy: '2026-05-02T07:00:00.000Z',
       initialSoc_percent: 42,
       rebalanceWindow,
       rows,
@@ -121,8 +122,7 @@ describe('optimizer controller', () => {
     expect(tableArgs.showDess).toBe(false);
     expect(tableArgs.rebalanceWindow).toBe(rebalanceWindow);
     expect(tableArgs.evSettings).toEqual({
-      // Legacy absolute datetime resolves to its own instant (ms).
-      departureTime: new Date('2026-05-01T18:30').getTime(),
+      departureTime: '2026-05-02T07:00:00.000Z', // the server's deadline, as sent with the plan
       targetSoc_percent: 80,
     });
 
@@ -137,7 +137,7 @@ describe('optimizer controller', () => {
     expect(services.drawSocChart).toHaveBeenCalledWith(els.soc, rows, 30, tableArgs.evSettings, null);
     expect(services.drawPricesStepLines).toHaveBeenCalledWith(els.prices, rows, 30);
     expect(services.drawLoadPvGrouped).toHaveBeenCalledWith(els.loadpv, rows, 30);
-    expect(services.updateEvPanel).toHaveBeenCalledWith(els, rows, summary, 30, null);
+    expect(services.updateEvPanel).toHaveBeenCalledWith(els, rows, summary, 30, null, '2026-05-02T07:00:00.000Z');
     expect(els.status.textContent).toBe('Plan updated');
     expect(els.run.disabled).toBe(false);
     expect(els.run.classList.contains('loading')).toBe(false);
@@ -159,7 +159,23 @@ describe('optimizer controller', () => {
     // overlaid (5th arg stays null); it only goes to the EV tab.
     expect(services.drawSocChart).toHaveBeenCalledWith(els.soc, rows, 30, expect.anything(), null);
     // EV panel renders the preview schedule + summary and receives the preview object.
-    expect(services.updateEvPanel).toHaveBeenCalledWith(els, previewRows, previewSummary, 30, evPreview);
+    expect(services.updateEvPanel).toHaveBeenCalledWith(els, previewRows, previewSummary, 30, evPreview, null);
+  });
+
+  it('draws every panel at the deadline of the plan on screen, whatever the form holds', async () => {
+    const { controller, els, rows, services } = setupController();
+    services.fetchLastPlan.mockResolvedValue({ rows, solverStatus: 'Optimal', evReadyBy: '2026-05-03T07:00:00.000Z' });
+
+    await controller.hydrateFromCachedPlan();
+    els.evDepartureTime.value = '18:00'; // edited, not solved yet
+    controller.onTableDisplayChange({});
+
+    const deadline = expect.objectContaining({ departureTime: '2026-05-03T07:00:00.000Z' });
+    expect(services.renderTable).toHaveBeenCalledTimes(2);
+    for (const [args] of services.renderTable.mock.calls) expect(args.evSettings).toEqual(deadline);
+    expect(services.drawFlowsBarStackSigned.mock.calls[0][4]).toEqual(deadline);
+    expect(services.drawSocChart.mock.calls[0][3]).toEqual(deadline);
+    expect(services.updateEvPanel.mock.calls[0][5]).toBe('2026-05-03T07:00:00.000Z');
   });
 
   it('re-renders cached table rows when table display toggles change', async () => {

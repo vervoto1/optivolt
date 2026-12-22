@@ -7,7 +7,7 @@ import { recordFullSocObservation } from './rebalance-nudge.ts';
 import { extendedWindowEndMs, extractWindow, getForecastTimeRange, getQuarterStart, getSeriesEndMs, sampleSeriesAt } from '../../lib/time-series-utils.ts';
 import { fetchHaEntityState } from './ha-client.ts';
 import { resolveEvMode } from './ev-mode.ts';
-import { resolveDepartureMs } from './ev-departure.ts';
+import { overdueEvDeadlineMs, resolveEvDeadlineMs, type EvDeadlinePlan } from './ev-departure.ts';
 import { fetchEvTargetSoc } from './ev-target-soc.ts';
 import { evChargeWattsPerAmp } from '../../lib/build-lp.ts';
 import { resolveExportPrices, terminalTailMinPrice, type ExportPriceRegime } from '../../lib/export-tariff.ts';
@@ -49,20 +49,33 @@ export interface EvLiveState {
   pluggedIn: boolean;
   soc_percent: number;
   targetSoc_percent?: number;
+  /**
+   * The "ready by" deadline this plan is made for (null: none), resolved at the
+   * real time rather than at the start of the running slot. Left out (scripts):
+   * resolved from the settings at the start of slot 0.
+   */
+  deadlineMs?: number | null;
+  /** The charge for a deadline that has just passed is still running: finish it first, as soon as possible. */
+  finishCharge?: boolean;
 }
 
-function departureTimeToSlot(
-  departureMs: number,
-  startMs: number,
-  stepSize_m: number,
-  T: number,
-): number {
-  /* v8 ignore next — unreachable: the only caller guards departureMs != null and resolveDepartureMs only ever yields null or a finite number */
-  if (!Number.isFinite(departureMs)) return 0;
+/**
+ * Whole slots from `startMs` to the deadline; 0 when it has passed. A deadline
+ * inside slot 0 counts as one slot: rounding it down to none would read as "no
+ * deadline" and drop a charge in its last minutes.
+ */
+function departureTimeToSlot(departureMs: number, startMs: number, stepSize_m: number): number {
+  if (departureMs <= startMs) return 0;
+  return Math.max(1, Math.floor((departureMs - startMs) / (stepSize_m * 60_000)));
+}
 
-  const slotsAvailable = Math.floor((departureMs - startMs) / (stepSize_m * 60_000));
-  if (slotsAvailable <= 0) return 0;
-  return Math.min(slotsAvailable, T + 1);
+/** Slots a charge from the live SoC to the target takes at full power (at least one). */
+function slotsToTarget(evState: EvLiveState, targetSoc_percent: number, maxPow_W: number, settings: Settings): number {
+  const needed_Wh = (targetSoc_percent - evState.soc_percent) / 100 * settings.evBatteryCapacity_kWh * 1000;
+  const perSlot_Wh = maxPow_W * settings.stepSize_m / 60 * settings.evChargeEfficiency_percent / 100;
+  // The epsilon keeps float noise from adding a slot, which would leave the
+  // solver free to skip the running one.
+  return Math.max(1, Math.ceil(needed_Wh / perSlot_Wh - 1e-9));
 }
 
 /**
@@ -395,17 +408,21 @@ export function buildSolverConfigFromSettings(
     // charging in the cheapest hours along the way. (Only reached when the EV is
     // connected, so the home-battery co-optimisation still ignores an absent EV.)
     //
-    // The deadline is a wall-clock time-of-day + today/tomorrow selector resolved
-    // relative to now, so it can't drift into the past. Should it still resolve to
-    // an elapsed instant (e.g. "today" at a time already gone, or a legacy absolute
-    // datetime) departureTimeToSlot returns 0; rather than silently disabling EV
-    // planning until the user re-picks, treat that as "no deadline" and fall back to
-    // the end of the horizon so the car keeps getting a charge-to-target plan.
-    const departureMs = resolveDepartureMs(settings.evDepartureTime, settings.evDepartureDay, nowMs);
-    const depSlot = departureMs != null
-      ? departureTimeToSlot(departureMs, nowMs, settings.stepSize_m, T)
-      : T;
-    const D = depSlot > 0 ? depSlot : T;
+    // The deadline is a standing daily wall-clock time, so it always lies ahead.
+    // Only a legacy absolute datetime can have elapsed; departureTimeToSlot then
+    // returns 0, and rather than silently disabling EV planning until the user
+    // re-picks, treat that as "no deadline" and fall back to the end of the
+    // horizon so the car keeps getting a charge-to-target plan.
+    //
+    // An unfinished charge whose deadline has just passed is due as soon as it can
+    // be done: with exactly the slots it needs, every one of them charges, from
+    // the running one on. The next deadline is planned once it is finished.
+    const departureMs = evState.deadlineMs !== undefined ? evState.deadlineMs : resolveEvDeadlineMs(settings, nowMs);
+    let depSlot = 0; // slots until the target is due; 0 = no deadline
+    if (evState.finishCharge) depSlot = Math.min(slotsToTarget(evState, targetSoc_percent, maxPow_W, settings), T);
+    else if (departureMs != null) depSlot = departureTimeToSlot(departureMs, nowMs, settings.stepSize_m);
+    // T + 1 = past the horizon: buildLP then sets no target.
+    const D = depSlot > 0 ? Math.min(depSlot, T + 1) : T;
     // Earliest-start window: slot index at/after which charging is allowed.
     const startSlot = startTimeToSlot(settings.evStartTime, nowMs, settings.stepSize_m);
 
@@ -471,8 +488,9 @@ export function buildSolverConfigFromSettings(
       // possible, via the mask-exempt minimum-SoC floor, so it never waits
       // while below it.
       const deferMin_percent = settings.evDeferMinSoc_percent ?? DEFAULT_EV_DEFER_MIN_SOC_PERCENT;
-      const noDeadline = departureMs == null || depSlot <= 0;
-      const deadlinePastFirm = departureMs != null && depSlot > T;
+      const noDeadline = depSlot === 0;
+      const deadlinePastFirm = depSlot > T;
+      if (deadlinePastFirm) ev.evDeadlineSlot = depSlot;
       if (settings.extendedHorizon?.mode === 'on'
         && ((noDeadline && deferMin_percent < targetSoc_percent) || deadlinePastFirm)) {
         ev.evDeferToForecast = true;
@@ -858,9 +876,7 @@ export function buildExtendedSolverConfig({
     // Due at a deadline past the firm part (capped at the extended end), else
     // at the extended end.
     const totalSlots = firmSlots + extendedSlots;
-    const departureMs = resolveDepartureMs(settings.evDepartureTime, settings.evDepartureDay, nowMs);
-    const deadlineSlots = departureMs != null ? Math.floor((departureMs - nowMs) / stepMs) : 0;
-    cfg.ev = { ...firmCfg.ev, evDepartureSlot: deadlineSlots > firmSlots ? Math.min(deadlineSlots, totalSlots) : totalSlots };
+    cfg.ev = { ...firmCfg.ev, evDepartureSlot: Math.min(firmCfg.ev.evDeadlineSlot ?? totalSlots, totalSlots) };
   }
 
   if (settings.exportTariff && firmCfg.exportTariffInfo) {
@@ -967,13 +983,32 @@ export interface SolverInputsOptions {
    * persisted (only the `soc` field) before the config is built.
    */
   readLiveSoc?: (settings: Settings) => Promise<number>;
+  /** The plan now in force: tells whether the car was still charging for a deadline that has passed since. */
+  lastPlan?: EvDeadlinePlan;
+}
+
+export interface SolverInputs {
+  cfg: SolverConfig;
+  timing: { startMs: number; stepMin: number };
+  data: Data;
+  settings: Settings;
+  evState?: EvLiveState;
+  /** The "ready by" deadline the plan is made for (null: none set). */
+  evDeadlineMs: number | null;
+  /** Set when the plan first finishes the charge for this deadline, which has already passed. */
+  evOverdueDeadlineMs?: number;
 }
 
 export async function getSolverInputs(
-  { readLiveSoc }: SolverInputsOptions = {},
-): Promise<{ cfg: SolverConfig; timing: { startMs: number; stepMin: number }; data: Data; settings: Settings; evState?: EvLiveState }> {
+  { readLiveSoc, lastPlan }: SolverInputsOptions = {},
+): Promise<SolverInputs> {
   const settings = await loadSettings();
-  const startMs = getQuarterStart(new Date(), settings.stepSize_m);
+  const nowMs = Date.now();
+  const startMs = getQuarterStart(nowMs, settings.stepSize_m);
+  // Resolved once per plan, at the real time: `startMs` can lie minutes back,
+  // before a deadline that has passed or a setting saved in this slot.
+  const evDeadlineMs = resolveEvDeadlineMs(settings, nowMs);
+  let evOverdueDeadlineMs: number | undefined;
 
   // Live SoC first, outside the data lock (an MQTT round-trip can take seconds).
   let liveSoc: SocData | undefined;
@@ -1007,7 +1042,7 @@ export async function getSolverInputs(
         && plugEntity.state !== 'unknown'
         && plugEntity.state !== 'off';
       if (Number.isFinite(soc_percent)) {
-        evState = { pluggedIn, soc_percent };
+        evState = { pluggedIn, soc_percent, deadlineMs: evDeadlineMs };
         if (liveTarget != null) {
           evState.targetSoc_percent = liveTarget;
           // Every failure path here is deliberately silent, so the success path
@@ -1017,6 +1052,13 @@ export async function getSolverInputs(
           if (liveTarget !== settings.evTargetSoc_percent) {
             console.log(`[ev] target SoC ${liveTarget}% read from ${settings.evTargetSocEntity} (overrides the ${settings.evTargetSoc_percent}% setting)`);
           }
+        }
+        const target_percent = liveTarget ?? settings.evTargetSoc_percent;
+        const overdueMs = overdueEvDeadlineMs(lastPlan, settings, nowMs);
+        if (overdueMs != null && pluggedIn && soc_percent < target_percent) {
+          evOverdueDeadlineMs = overdueMs;
+          evState.finishCharge = true;
+          console.log(`[ev] still charging at the "ready by" deadline (${soc_percent}% of ${target_percent}%): finishing that first`);
         }
       }
     } catch (err) {
@@ -1030,5 +1072,5 @@ export async function getSolverInputs(
 
   // evState is returned for the EV preview, which plans the car as if plugged
   // in now and needs the live SoC/target that was read here.
-  return { cfg, timing: { startMs, stepMin: settings.stepSize_m }, data, settings, evState };
+  return { cfg, timing: { startMs, stepMin: settings.stepSize_m }, data, settings, evState, evDeadlineMs, evOverdueDeadlineMs };
 }

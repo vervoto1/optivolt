@@ -48,7 +48,8 @@ toolchain** — copy the release artifacts instead.
    solve time and per-slot plan differences. Run it again against a snapshot of
    the production `DATA_DIR` (`data.json` + `settings.json`) so the gate covers
    the plan that actually runs — `scripts/prod-solver-gate.sh <addon-host>`
-   fetches the snapshot from the running add-on (or takes the two files) and
+   fetches the snapshot from the running add-on (with its `api_token` in the
+   environment variable `OPTIVOLT_API_TOKEN`; or takes the two files) and
    compares against the build of a given commit (`REF=`), so it also works
    after the swap. Status or objective differences fail the gate;
    differing rows at an equal objective are alternative optima — review them.

@@ -13,7 +13,7 @@ import {
   fmtZonedWeekday,
   spansMultipleDays,
 } from '../../app/src/time-zone.js';
-import { toDatetimeLocal, fromDatetimeLocal, resolveDepartureMs, evSocPoint } from '../../app/src/utils.js';
+import { toDatetimeLocal, fromDatetimeLocal, evSocPoint } from '../../app/src/utils.js';
 import { buildTimeAxisFromTimestamps } from '../../app/src/charts/core.js';
 
 // The suite runs with TZ=Europe/Amsterdam (vitest.config.js), so these tests
@@ -94,14 +94,6 @@ describe('wall time ↔ instant in the display zone', () => {
     // Spring gap: 02:30 does not exist; resolves forward to 03:30 CEST.
     expect(zonedWallTimeToMs(2026, 3, 29, 2, 30)).toBe(Date.parse('2026-03-29T01:30:00Z'));
     expect(zonedWallTimeToMs(2026, 3, 29, 12, 0)).toBe(Date.parse('2026-03-29T10:00:00Z'));
-  });
-
-  it('resolves an EV departure time in the display zone', () => {
-    setDisplayTimeZone('UTC');
-    expect(resolveDepartureMs('14:00', 'today', SLOT_MS)).toBe(Date.parse('2026-10-09T14:00:00Z'));
-    expect(resolveDepartureMs('14:00', 'tomorrow', SLOT_MS)).toBe(Date.parse('2026-10-10T14:00:00Z'));
-    setDisplayTimeZone('Europe/Amsterdam');
-    expect(resolveDepartureMs('14:00', 'today', SLOT_MS)).toBe(Date.parse('2026-10-09T12:00:00Z'));
   });
 });
 

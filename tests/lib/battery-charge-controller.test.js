@@ -28,6 +28,7 @@ describe('nearestLevel', () => {
   it('returns the closest rung VALUE, even when the ladder is unsorted', () => {
     expect(nearestLevel([0, 50, 180, 400], 360)).toBe(400);
     expect(nearestLevel([0, 50, 180, 400], 30)).toBe(50);
+    expect(nearestLevel([0, 50, 180, 400], Infinity)).toBe(400); // "no limit"
     // Indexing the raw (unsorted) array with nearestLevelIndex would mis-pick here.
     expect(nearestLevel([50, 400, 180, 0], 400)).toBe(400);
   });

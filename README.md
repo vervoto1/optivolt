@@ -43,6 +43,7 @@ Plan and control a home energy system with forecasts, dynamic tariffs, and a day
    *(Note: OptiVolt automatically connects to the internal HA WebSocket API using the supervisor token to fetch historical sensor data.)*
 4. **Start and verify:**
    Start the OptiVolt add-on, open the UI, and verify that data (time series, prices, SoC, etc.) is being fetched correctly.
+5. **Only if something else calls the API** (an automation, a script, a browser outside Home Assistant): set an API token, see [API access](#api-access).
 
 **Alternative: manual rsync deployment** — If you prefer to deploy from a local clone rather than using the GHCR image, expose the HA `/addons` directory via the Samba share add-on, mount it on your computer, and sync with:
 ```bash
@@ -68,13 +69,33 @@ The web UI ships a precompiled Tailwind stylesheet (`app/vendor/tailwind.css`). 
 - `DATA_DIR` (default `<repo>/data`); stores `settings.json`, `data.json`, and `prediction-config.json`
 - `VRM_INSTALLATION_ID`, `VRM_TOKEN` (enable VRM refresh routes)
 - `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` (optional; required to push Dynamic ESS schedules)
+- `API_TOKEN` (optional): every request then needs this token, see [API access](#api-access). Without it the server is open to anyone who can reach the port and says so once at startup; set `HOST=127.0.0.1` to serve only this machine
 - `MQTT_TLS` (`true`/`1` to enable TLS; default port becomes 8883), `MQTT_TLS_INSECURE` (`true`/`1` to skip certificate verification)
 
 Create a `.env.local` file in the project root to set these variables for local development.
 
+## API access
+
+The OptiVolt panel in the Home Assistant sidebar uses Home Assistant's own login and needs no setup. Every other request to the add-on, for the web page as well as the API, needs the token from the add-on option `api_token`. Without the option set, such a request gets a `401`.
+
+1. In the add-on's **Configuration** tab, turn on **Show unused optional configuration options**, set **API token** to a long random value (for example from `openssl rand -hex 32`) and restart the add-on.
+2. Put the same value in Home Assistant's `secrets.yaml`, with `Bearer ` in front of it:
+   ```yaml
+   optivolt_authorization: "Bearer YOUR_API_TOKEN"
+   ```
+3. Send it with every call, as the examples below do with `!secret optivolt_authorization`.
+
+**Address.** Home Assistant reaches the add-on on the add-on network, so no port has to be open: `http://601a68d0-optivolt:3000` when it was installed from this repository, `http://local-optivolt:3000` for a local copy. The add-on's **Info** tab shows the host name.
+
+**Port 3070.** The add-on no longer opens a port on your network by default. To reach it from another device, enter a host port (3070 before) in the **Network** section of the **Configuration** tab. A port you saved there earlier stays as it was, also after an update: clear the field to close it. If you never changed that section, the update closes port 3070. The port speaks plain HTTP, so the token crosses your network unencrypted; don't forward the port to the internet.
+
+**Browser.** Opening the port in a browser shows a login box: any user name, with the token as the password. Changes that a page on another site tries to make with that stored login are refused with a `403`.
+
+`GET /health` answers without a token only from inside the container (its health check).
+
 ## Home Assistant Integration
 
-Optivolt is designed to be coordinated heavily via Home Assistant. Below are the steps and examples to automate its features.
+Optivolt is designed to be coordinated heavily via Home Assistant. Below are the steps and examples to automate its features. The examples that call the API need the token and the address from [API access](#api-access).
 
 ### 1. Trigger the Optimizer Loop
 > **Note:** This step is no longer needed if you enable the built-in auto-calculate timer in Settings. The rest_command below is kept as a manual alternative.
@@ -83,8 +104,10 @@ Optivolt relies on a periodic trigger to fetch new data, calculate a plan, and (
 ```yaml
 rest_command:
   optivolt_calculate:
-    url: "http://localhost:3070/calculate/"
+    url: "http://601a68d0-optivolt:3000/calculate/"
     method: POST
+    headers:
+      authorization: !secret optivolt_authorization
     content_type: "application/json"
     payload: >-
       {
@@ -108,6 +131,18 @@ automation:
 ### 1a. Built-in Auto-Calculate Timer
 OptiVolt can run calculations automatically on a configurable interval without any external automation. Enable it in **Settings → Auto-Calculate** and set the desired interval. When active, OptiVolt will periodically call the full pipeline (fetch VRM data → solve LP → optionally write to Victron) on its own. No HA automation or REST command trigger is required.
 
+### 1b. Alarm When Planning Stops
+While Auto-Calculate is on with **Write to Victron**, OptiVolt puts a notification in Home Assistant when
+
+- no plan has reached the inverter for 30 minutes (with an interval above 14 minutes: two intervals plus 2 minutes), or
+- the inverter has less than 6 hours of schedule left, usually because tomorrow's prices have not arrived. The schedule then ends at midnight, so this alarm comes just after 18:00.
+
+The notification says what stopped, since when, the last error and until when the inverter has a schedule. There is one per incident; it goes away by itself when planning works again. When the add-on was off for more than 10 minutes, no alarm is raised in the first 15 minutes after the start (with an interval above 10 minutes: one interval plus 5 minutes), and none while Auto-Calculate or Write to Victron is off.
+
+For a message on your phone as well, enter a notify service such as `notify.mobile_app_phone` in **Settings → Auto-Calculate → Alarm on your phone**. It is sent once when the alarm starts and once when it is over. Home Assistant forgets its notifications when it restarts, so during an incident the phone message is the one that lasts.
+
+Outside the add-on this uses the Home Assistant URL and token from the settings; without a token the alarm is only logged.
+
 ### 2. Victron DESS Mode 4 (Automatic)
 OptiVolt automatically sets Dynamic ESS to **Mode 4** (Custom/Node-RED) via MQTT before writing schedules. This tells the VRM cloud to stop sending its own schedules, giving OptiVolt full local control of the inverter. Mode 4 does not persist across GX reboots, so OptiVolt checks and re-applies it on every schedule write.
 
@@ -117,14 +152,16 @@ OptiVolt writes both `Soc` and `TargetSoc` fields per schedule slot for compatib
 
 ### 2a. Shore Current Optimizer
 
-OptiVolt can optionally adjust the Victron shore current limit while the current DESS slot is explicitly charging the battery from the grid. The loop observes battery power, the configured Multi RS MPPT operation mode, and the current shore limit over MQTT. When the MPPT reports `MPPT active`, it probes the shore limit upward by the configured step. When the MPPT reports `Voltage/current limited`, it backs off by the same step so PV is not curtailed.
+OptiVolt can optionally adjust the Victron shore current limit while the current DESS slot is explicitly charging the battery from the grid. The loop observes battery power, the configured Multi RS MPPT operation mode, and the current shore limit over MQTT. When the MPPT reports `MPPT active`, it probes the shore limit upward by the configured step. When the MPPT reports `Voltage/current limited`, it backs off by the same step so PV is not curtailed. After a step down it waits 60 s before it steps up again.
 
-The optimizer only runs when all gates pass:
+The optimizer only steps the limit when all gates pass:
 - `shoreOptimizer.enabled` is true.
-- Battery power is above `minChargingPowerW`.
+- Battery power is above `minChargingPowerW` (for a step down only).
 - The current cached OptiVolt plan row has `g2b > 0`, unless `gateOnDessSchedule` is disabled.
 - MQTT readings are fresh.
 - The MPPT state is either active or voltage/current limited.
+
+One write limits every inverter in the system, so the limit is always given back. It goes straight to `maxShoreA` when the slot is not a grid-charge slot, when the solar charger is off, and while PV curtailment holds the panels off; when the optimizer is switched off or set to dry run; and when OptiVolt stops. A limit left low by a crash or power cut is released by the first ticks after the next start. While the optimizer is on, `maxShoreA` is therefore the grid limit of the house: set a lower limit there, not on the GX. An optimizer that is off never writes. `POST /settings` refuses limits outside 0–25 A or a minimum that is not below the maximum.
 
 The default config is scoped to one controller path only: `multi/6/Pv/0/MppOperationMode` and `multi/6/Ac/In/1/CurrentLimit`. It does not aggregate across other MPPTs or write other Multi instances. `dryRun` defaults to true and logs would-be writes without publishing; disable dry run only after validating behavior. The current runtime state is available at `GET /shore-optimizer/status`.
 
@@ -132,7 +169,7 @@ The default config is scoped to one controller path only: `multi/6/Pv/0/MppOpera
 
 Two voltage-driven runtime controllers protect the LiFePO4 pack, configured on the **Settings → Battery** sub-tab. Both read live cell data from the `essConfig` entities used by the ESS dashboard, both default to **disabled + dry-run**, and both write Home Assistant `number` entities via service calls (no MQTT). Status for both is exposed at `GET /battery`.
 
-- **Charge-current limiter** (`batteryChargeControl`). Reacts to the live max cell voltage across all configured batteries and walks a discrete current ladder (default `400, 180, 50, 0` A): an emergency stop to 0 A above `emergencyVoltage` (3.65 V), a one-rung step **down** above `reduceVoltage` (3.5 V), and a dwell-gated one-rung step **up** below `restoreVoltage` (3.4 V). It writes `essConfig.system.maxChargeCurrentEntity`. It is boot-seeded from the observed register (no write on the first tick), idempotent, and fail-safe (holds on any read/write error or missing voltage). This replaces the Home Assistant "Battery Charge Current State Machine" automation. Unlike the planner-side CV-phase taper (which caps the charge power the optimizer *schedules*), this actuates the real register in real time.
+- **Charge-current limiter** (`batteryChargeControl`). Reacts to the live max cell voltage across all configured batteries and walks a discrete current ladder (default `400, 180, 50, 0` A): an emergency stop to 0 A above `emergencyVoltage` (3.65 V), a one-rung step **down** above `reduceVoltage` (3.5 V), and a dwell-gated one-rung step **up** below `restoreVoltage` (3.4 V). It writes `essConfig.system.maxChargeCurrentEntity`. It is boot-seeded from the observed register (no write on the first tick unless the voltage already asks for less). Lowering follows the register: a reduction is sent on every tick while the register reads above the target, so a command that Home Assistant accepted while the entity was unavailable is repeated. Raising needs a readable register and a plausible voltage from every pack; a missing pack that was last seen at or above `restoreVoltage`, or never, holds the limit and is named in the status. Without any valid voltage nothing is written. `POST /settings` refuses voltages outside 2.5–3.65 V or not in the order restore < reduce < emergency. This replaces the Home Assistant "Battery Charge Current State Machine" automation. Unlike the planner-side CV-phase taper (which caps the charge power the optimizer *schedules*), this actuates the real register in real time.
 - **Cell-balancing tuner** (`batteryBalanceControl`). For each BMS, reads max cell voltage + pack current and writes that BMS's `balanceStartVoltageEntity` and `balanceTriggerVoltageEntity`: a tight trigger with a high start near the top of charge, a looser trigger stepped down toward a bottom floor, and a high-current back-off. It writes only when the decided values differ from the BMS's current ones. This replaces the Home Assistant `periodic_balance_check` automation; the JK BMS still performs the actual balancing.
 
 Single-owner contention is detected and logged if the matching HA automation is still running on the same register, so leaving dry-run on while you validate is safe. To go live: disable the HA automation, then clear `dryRun` and enable the OptiVolt controller.
@@ -142,8 +179,10 @@ Call the endpoint `/predictions/forecast/now` periodically from Home Assistant (
 ```yaml
 rest_command:
   optivolt_predict:
-    url: "http://localhost:3070/predictions/forecast/now"
+    url: "http://601a68d0-optivolt:3000/predictions/forecast/now"
     method: GET
+    headers:
+      authorization: !secret optivolt_authorization
 ```
 
 ### 3a. Automatic Strategy Selection (Optional)
@@ -183,8 +222,10 @@ If you don't use VRM for pricing and instead manually push data (by setting data
 ```yaml
 rest_command:
   optivolt_push_prices:
-    url: "http://localhost:3070/data"
+    url: "http://601a68d0-optivolt:3000/data"
     method: POST
+    headers:
+      authorization: !secret optivolt_authorization
     content_type: "application/json"
     payload: >-
       {% set import_data = state_attr('sensor.ecopower_consumption_price', 'consumption_data') %}
@@ -214,7 +255,7 @@ rest_command:
 ### 5. EV Charging
 OptiVolt plans EV charging **natively** in the optimizer (it is the EV charging authority — there is no separate HA scheduler), co-optimised with the home battery so the two never fight for the same cheap hours.
 
-- Configure in **Settings → EV Charging**: enable the feature, set the SoC/plug sensor entities, charger current/phases, battery capacity, target SoC and the "ready by" deadline. "Ready by" is a wall-clock time + Today/Tomorrow selector resolved relative to now (leave the time empty to simply charge to target by the end of the plan); it can't go stale or point past tomorrow. With the multi-day horizon `on` and no "ready by" time, "the end of the plan" is the end of the forecast days, and a "ready by" time after the published prices is honoured in the forecast days: the car charges in the cheapest slots before then, published or predicted, and waits while the cheapest are still forecasts. It is first charged to **Charge right away up to SoC** (`evDeferMinSoc_percent`, default 20 %) as soon as possible, whatever the price (like the minimum SoC), so it never waits while below it. A predicted slot must beat the published ones by `riskMargin_cents_per_kWh` before the charge waits for it, and nothing is charged on a forecast price: the plan is re-solved every cycle, so the charge happens once those slots have published prices. Without a "ready by" time, a value at or above the target SoC turns waiting off (target due by the end of the published prices, as before). The EV tab lists a waiting charge faded and tagged "forecast" (its totals cover the published prices only), and `GET /ev/status` reports `targetDeferred: true` with `targetMet: null` while the target is due in a forecast slot. The car is only folded into the home-battery co-optimisation when it is actually plugged in.
+- Configure in **Settings → EV Charging**: enable the feature, set the SoC/plug sensor entities, charger current/phases, battery capacity, target SoC and the "ready by" deadline. "Ready by" is a standing daily clock time in the server's time zone: the deadline is the next occurrence of that time, stays put at midnight and moves to the next day only once it has passed. The Today/Tomorrow selector says which day it first applied to, counted from the moment you saved it: "Tomorrow 09:00" saved at 07:00 skips the 09:00 two hours later, and from the next day on both settings mean the same. Leave the time empty to simply charge to target by the end of the plan. If the car is still charging and below its target when the deadline passes, that charge is finished first, for up to an hour and whatever the price (a price limit still applies); then the next deadline is planned. `readyBy` in `GET /ev/status` and `GET /ev/current` and `evReadyBy` in `GET /calculate/last` give the resolved deadline. With the multi-day horizon `on` and no "ready by" time, "the end of the plan" is the end of the forecast days, and a "ready by" time after the published prices is honoured in the forecast days: the car charges in the cheapest slots before then, published or predicted, and waits while the cheapest are still forecasts. It is first charged to **Charge right away up to SoC** (`evDeferMinSoc_percent`, default 20 %) as soon as possible, whatever the price (like the minimum SoC), so it never waits while below it. A predicted slot must beat the published ones by `riskMargin_cents_per_kWh` before the charge waits for it, and nothing is charged on a forecast price: the plan is re-solved every cycle, so the charge happens once those slots have published prices. Without a "ready by" time, a value at or above the target SoC turns waiting off (target due by the end of the published prices, as before). The EV tab lists a waiting charge faded and tagged "forecast" (its totals cover the published prices only), and `GET /ev/status` reports `targetDeferred: true` with `targetMet: null` while the target is due in a forecast slot. The car is only folded into the home-battery co-optimisation when it is actually plugged in.
 - When `evActuationEnabled` is on, OptiVolt drives the charger directly (switch + charge-current entities); otherwise it plans the EV demand and shows it as an orange bar in the energy-flow charts.
 - **Charge taper (learned, forecast-only):** enable **Model charge taper (learned)** to forecast the car's charge-acceptance taper near full SoC. OptiVolt learns the acceptance curve from the car's own SoC history (the same adaptive-learning pipeline as the home battery) and caps the planned EV charge power per SoC band, so the plan stops assuming a flat rate up to target. It never *commands* a lower current — the car's BMS already tapers physically; this only makes the plan realistic. Requires adaptive learning in **auto** mode and accrues confidence over a few charging sessions before it applies.
 
@@ -224,7 +265,9 @@ Poll the `/ev/current` endpoint every minute to get the current slot's EV chargi
 
 ```yaml
 rest:
-  - resource: http://localhost:3070/ev/current
+  - resource: http://601a68d0-optivolt:3000/ev/current
+    headers:
+      Authorization: !secret optivolt_authorization
     scan_interval: 60
     sensor:
       - name: "OptiVolt EV Charge Mode"
@@ -300,6 +343,8 @@ Key services under `api/services/`:
 - `ha-ev-service.ts` — Reads EV charging schedule from Home Assistant REST API.
 - `ha-price-service.ts` — Reads electricity prices from Home Assistant sensor (e.g., GE Spot).
 - `auto-calculate.ts` — Internal timer that triggers calculations on a configurable interval.
+- `plan-status.ts` — The persisted status record: last plan that reached the inverter, last schedule write, schedule end, last error (`plan-error-text.ts` puts it in plain words).
+- `plan-alarm.ts` — Warns through Home Assistant when planning stops or the inverter's schedule runs out.
 - `plan-history-store.ts` — Persists plan snapshots (predicted SoC trajectories) for adaptive learning.
 - `soc-tracker.ts` — Samples actual battery SoC from MQTT and stores in a ring buffer.
 - `plan-accuracy-service.ts` — Compares predicted vs actual SoC to compute deviation metrics.
@@ -307,6 +352,7 @@ Key services under `api/services/`:
 
 The **UI** is static and calls the **Express API** on the same origin. Server-owned state lives in `DATA_DIR`:
 
+- `plan-status.json` stores the planning status record and the state of its alarm, so a restart does not reset the clock.
 - `settings.json` stores system, algorithm, Home Assistant, data-source, and EV settings.
 - `data.json` stores time-series data, current SoC, EV load, rebalance state, and manual prediction adjustments.
 - `prediction-config.json` stores load/PV prediction model configuration.
@@ -335,6 +381,7 @@ The **API** exposes:
   ```
 - `POST /calculate` — Builds and solves the LP with **HiGHS** from persisted settings/data. Optional body flags: `updateData` refreshes VRM series before solving, and `writeToVictron` attempts an MQTT DESS schedule write.
 - `GET /calculate/last` — Returns the cached last plan (same payload shape as `POST /calculate`, plus `computedAtMs`) without triggering a solve; 404 until a first plan has been computed. The web UI hydrates from this on page load so the dashboard renders instantly instead of waiting for a solve.
+- `GET /status` — How automatic planning is doing: `lastPlanAtMs` (last plan that reached the inverter), `lastWriteAtMs` (last schedule write), `scheduleEndMs`, `lastError` (`atMs`, `stage`, `message`), `alarm` (`sinceMs`, `reason`: `noPlan` or `shortSchedule`; `null` when all is well) and `watching` (automatic planning with writing to the inverter is on). Always 200; `/health` is separate and does not depend on it.
 - `POST /vrm/refresh-settings` — Fetches latest Dynamic ESS limits/settings from VRM and persists.
 - `GET /predictions/config` — Reads prediction configuration plus `isAddon`.
 - `POST /predictions/config` — Saves prediction configuration (merged into the stored config; only the keys you send are validated). `historicalPredictor.lookbackWeeks` must be an integer from 1 to 52, `activeType` one of `historical`/`fixed`/`temperature`, `dayFilter`/`aggregation` known values, `temperaturePredictor` `{ sensor, lookbackWeeks 1–8, dayFilter, bins 2–8 }`, and `sensors`/`derived`/`pvConfig` must be well-formed — anything else is a 400. Home Assistant URL/token are intentionally stored in `/settings`, not this file, and are stripped if sent.

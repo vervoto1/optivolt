@@ -10,6 +10,7 @@
 
 import { fetchAutoSelect, fetchStoredSettings, runAutoSelect, saveStoredSettings } from '../api/api.js';
 import { debounce } from '../utils.js';
+import { showSaveStatus } from '../save-status.js';
 import { formatStrategy, isSameStrategy } from './strategy.js';
 import { setRunButtonsDisabled } from './run-buttons.js';
 
@@ -87,11 +88,14 @@ export function readAutoSelectForm() {
 }
 
 async function saveAutoSelectSettings() {
+  let error = null;
   try {
     await saveStoredSettings({ predictionAutoSelect: readAutoSelectForm() });
   } catch (err) {
     console.warn('Failed to save auto-select settings:', err.message);
+    error = err.message;
   }
+  showSaveStatus(document.getElementById('save-status'), 'predictionAutoSelect', error);
 }
 
 export async function refreshAutoSelectStatus() {

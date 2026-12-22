@@ -5,8 +5,9 @@ import {
   drawLoadPvGrouped,
 } from "./charts.js";
 import { renderTable } from "./table.js";
-import { debounce, resolveDepartureMs, effectiveTargetSoc } from "./utils.js";
+import { debounce, effectiveTargetSoc } from "./utils.js";
 import { saveConfig } from "./config-store.js";
+import { showSaveStatus } from "./save-status.js";
 import { fetchLastPlan, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
 import {
@@ -56,6 +57,7 @@ export function createOptimizerController({ els, services = {} }) {
   let lastTableRows = [];
   let lastTableRebalanceWindow = null;
   let lastFlowsRenderData = null;
+  let lastEvReadyBy = null; // "ready by" deadline of the plan on screen (ISO)
   // Settings keys the user edited in this tab and that no successful save
   // has carried yet, each with the generation of its latest edit. A save
   // sends the form's current value for exactly these keys, whatever value the
@@ -166,6 +168,7 @@ export function createOptimizerController({ els, services = {} }) {
     renderGuarded("rebalance notice", () => deps.updateRebalanceNudgeUI(els, result.rebalanceNudge));
 
     const cfgForViz = getVizConfig();
+    lastEvReadyBy = result?.evReadyBy ?? null;
     let evSettings = null;
     renderGuarded("EV settings", () => { evSettings = getEvSettings(); });
 
@@ -187,6 +190,7 @@ export function createOptimizerController({ els, services = {} }) {
       evPreview?.summary ?? result?.summary,
       cfgForViz.stepSize_m,
       evPreview,
+      lastEvReadyBy,
     ));
     return failures;
   }
@@ -353,7 +357,13 @@ export function createOptimizerController({ els, services = {} }) {
   // to the error message when the save failed, else null (also when there was
   // nothing to save).
   function savePendingConfig() {
-    const run = saveChain.then(saveDirtySettings);
+    const run = saveChain.then(saveDirtySettings).then((settingsError) => {
+      // On every tab: a refused field keeps the typed value, and the status line
+      // is on the Optimizer tab only. Goes away with the save that carries
+      // everything again.
+      showSaveStatus(els.saveStatus, "settings", settingsError);
+      return settingsError;
+    });
     // saveDirtySettings never rejects; this keeps the chain alive even if it
     // ever did, so one broken save cannot block every later one.
     saveChain = run.catch(keepSaveChainAlive);
@@ -524,7 +534,9 @@ export function createOptimizerController({ els, services = {} }) {
 
   function getEvSettings() {
     return els.evEnabled?.checked ? {
-      departureTime: resolveDepartureMs(els.evDepartureTime?.value, els.evDepartureDay?.value),
+      // The deadline the server made the plan on screen for, never worked out
+      // here: the form may hold an edit that plan does not know yet.
+      departureTime: lastEvReadyBy,
       targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, els.evTargetSoc?.value),
     } : null;
   }

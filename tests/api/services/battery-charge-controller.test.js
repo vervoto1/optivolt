@@ -196,14 +196,13 @@ describe('battery-charge-controller — entity resolution + parsing', () => {
     expect(callHaService).not.toHaveBeenCalled();
   });
 
-  it('seeds to level 0 when the register read is unavailable at seed time', async () => {
-    // Voltage valid (hold band), but the register reads unavailable → observedLevel
-    // null → seed nearestLevel(levels, 0) = 0.
+  it('does not start from an unavailable register', async () => {
     mockStates({ 'sensor.v0': '3.45', 'sensor.v1': '3.45', 'number.cc': 'unavailable' });
     const r = await runBatteryChargeTick(NOW, settings());
-    expect(r.status).toBe('seeded');
-    expect(r.commandedLevel).toBe(0);
-    expect(r.observedLevel).toBeNull();
+    expect(r.status).toBe('error');
+    expect(r.reason).toMatch(/register unavailable/);
+    expect(r.commandedLevel).toBeNull();
+    expect(callHaService).not.toHaveBeenCalled();
   });
 
   it('tolerates a charge-current read failure on a later tick once already seeded', async () => {
@@ -582,5 +581,315 @@ describe('battery-charge-controller — releasing the limit when disabled', () =
     for (const release of pending) release();
     await vi.advanceTimersByTimeAsync(0);
     expect(calledValues().at(-1)).toBe(400);
+  });
+});
+
+// Home Assistant as it is: a service call on an unavailable entity gets a 200 and does nothing.
+function fakeHa({ v0 = '3.30', v1 = '3.30', registerA = 400 } = {}) {
+  const ha = { v0, v1, registerA, available: true, readFails: false, ignoreWrites: false };
+  fetchHaEntityState.mockImplementation(async ({ entityId }) => {
+    if (entityId === 'sensor.v0') return { state: ha.v0 };
+    if (entityId === 'sensor.v1') return { state: ha.v1 };
+    if (ha.readFails) throw new Error('timeout');
+    return { state: ha.available ? String(ha.registerA) : 'unavailable' };
+  });
+  callHaService.mockImplementation(async ({ data }) => {
+    if (ha.available && !ha.ignoreWrites) ha.registerA = data.value;
+  });
+  return ha;
+}
+
+/** Run `n` ticks 10 s apart; returns the last record. */
+function ticker(cfg = {}) {
+  let nowMs = NOW;
+  return async (n = 1) => {
+    let r;
+    for (let i = 0; i < n; i++) {
+      r = await runBatteryChargeTick(nowMs, settings({}, cfg));
+      nowMs += 10_000;
+    }
+    return r;
+  };
+}
+
+describe('battery-charge-controller — lowering until the register follows', () => {
+  let warnSpy;
+  beforeEach(() => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('emergency while the register is unavailable: 0 A is written as soon as it is back', async () => {
+    const ha = fakeHa();
+    const tick = ticker();
+    await tick();
+    ha.v0 = '3.66';
+    ha.available = false;
+    const lost = await tick(3);
+    expect(lost).toMatchObject({ status: 'error', wrote: true, targetLevel: 0, commandedLevel: 400 });
+    expect(lost.reason).toMatch(/not confirmed/);
+    expect(ha.registerA).toBe(400);
+
+    ha.available = true;
+    const back = await tick();
+    expect(ha.registerA).toBe(0);
+    expect(back).toMatchObject({ status: 'ok', reason: 'emergency', commandedLevel: 0 });
+    // Said once, not on every tick.
+    expect(warnSpy.mock.calls.filter(([m]) => m.includes('not confirmed'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['emergency', '3.66', 0],
+    ['reduce at the lowest rung', '3.55', 0],
+  ])('%s: writes on every tick while the register is above the target, whatever was commanded', async (_name, volts, target) => {
+    const ha = fakeHa({ registerA: 0, v0: '3.45' });
+    const tick = ticker();
+    await tick(); // seeded at 0 A, so 0 A counts as commanded
+    ha.v0 = volts;
+    ha.registerA = 400; // e.g. a GX restart put it back
+    ha.ignoreWrites = true;
+    await tick(3);
+    expect(calledValues()).toEqual([target, target, target]);
+    ha.ignoreWrites = false;
+    await tick(3);
+    expect(ha.registerA).toBe(target);
+    expect(callHaService).toHaveBeenCalledTimes(4);
+  });
+
+  it('compares the register itself, not the nearest rung: 20 A is not 0 A', async () => {
+    const ha = fakeHa({ registerA: 20, v0: '3.66' });
+    await ticker()(1);
+    expect(ha.registerA).toBe(0);
+  });
+
+  it.each([['3.66', 0], ['3.55', 180]])('a negative register means no limit: at %s V it is lowered to %i A', async (volts, expected) => {
+    const ha = fakeHa({ registerA: -1 });
+    const tick = ticker();
+    expect(await tick()).toMatchObject({ status: 'seeded', commandedLevel: 400, observedLevel: -1 });
+    ha.v0 = volts;
+    await tick();
+    expect(ha.registerA).toBe(expected);
+  });
+
+  it('a negative register is lowered on a ladder that has only 0 A too', async () => {
+    const ha = fakeHa({ registerA: -1, v0: '3.66' });
+    await ticker({ currentLevels: [0] })();
+    expect(ha.registerA).toBe(0);
+  });
+
+  it('a reduction never raises a register that is already lower', async () => {
+    const ha = fakeHa();
+    const tick = ticker();
+    await tick(); // commanded 400 A
+    ha.registerA = 0;
+    ha.v0 = '3.55'; // one rung below 400 A would be 180 A
+    const r = await tick();
+    expect(callHaService).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ reason: 'reduce', wrote: false, commandedLevel: 0 });
+  });
+
+  it('dry run does not repeat the simulated write', async () => {
+    const ha = fakeHa();
+    const tick = ticker({ dryRun: true });
+    await tick();
+    ha.v0 = '3.66';
+    expect(await tick()).toMatchObject({ status: 'dry_run' });
+    expect(await tick()).toMatchObject({ status: 'ok', reason: 'emergency' });
+    expect(callHaService).not.toHaveBeenCalled();
+  });
+});
+
+describe('battery-charge-controller — a register that cannot be read', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it.each([['unavailable', 'available', false], ['failing reads', 'readFails', true]])(
+    'at start with %s: waits below the emergency level, writes 0 A at it',
+    async (_name, key, value) => {
+      const ha = fakeHa({ v0: '3.55' });
+      ha[key] = value;
+      const tick = ticker();
+      expect(await tick()).toMatchObject({ status: 'error', wrote: false, commandedLevel: null });
+      expect(callHaService).not.toHaveBeenCalled();
+
+      ha.v0 = '3.65'; // exactly the emergency level
+      expect(await tick(2)).toMatchObject({ status: 'error', wrote: true, targetLevel: 0, commandedLevel: null });
+      expect(calledValues()).toEqual([0, 0]);
+
+      ha[key] = !value;
+      await tick();
+      expect(ha.registerA).toBe(0);
+      expect(getBatteryChargeStatus().commandedLevel).toBe(0);
+    },
+  );
+
+  it('does not raise the current blind, and raises it once the register is back', async () => {
+    const ha = fakeHa({ registerA: 50 });
+    const tick = ticker();
+    await tick();
+    ha.available = false;
+    const r = await tick(6);
+    expect(r).toMatchObject({ status: 'error', wrote: false, commandedLevel: 50 });
+    expect(callHaService).not.toHaveBeenCalled();
+    ha.available = true;
+    await tick();
+    expect(ha.registerA).toBe(180);
+  });
+
+  it('an unconfirmed 0 A that did arrive is picked up, so charging comes back', async () => {
+    const ha = fakeHa();
+    const tick = ticker();
+    await tick();
+    ha.v0 = '3.66';
+    ha.available = false;
+    await tick();
+    ha.available = true;
+    ha.registerA = 0;   // the entity came back between the read and the write
+    ha.v0 = '3.30';     // and without current the voltage dropped at once
+    await tick();
+    expect(getBatteryChargeStatus().commandedLevel).toBe(0);
+    await tick(12);
+    expect(ha.registerA).toBe(400);
+  });
+});
+
+describe('battery-charge-controller — raising needs every pack', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it.each(['unavailable', '0', '0.0', '9.99', '-3.4', 'garbage'])('holds and names a pack that was last high and now reads %s', async (reading) => {
+    const ha = fakeHa({ v0: '3.55', v1: '3.38' });
+    const tick = ticker();
+    await tick(4);
+    expect(ha.registerA).toBe(0);
+    ha.v0 = reading;
+    const r = await tick(30);
+    expect(ha.registerA).toBe(0);
+    expect(r).toMatchObject({ status: 'restore_blocked', missingPacks: ['B0'], maxCellVoltage: 3.38, wrote: false });
+    expect(r.reason).toBe('restore held: no valid cell voltage from B0 (last 3.550 V)');
+
+    ha.v0 = '3.35'; // it is back and low
+    expect(await tick(12)).toMatchObject({ missingPacks: [] });
+    expect(ha.registerA).toBe(400);
+  });
+
+  it('a pack last seen exactly at the restore voltage still holds', async () => {
+    const ha = fakeHa({ v0: '3.40', v1: '3.38', registerA: 50 });
+    const tick = ticker();
+    await tick();
+    ha.v0 = 'unavailable';
+    expect(await tick(12)).toMatchObject({ status: 'restore_blocked' });
+    expect(ha.registerA).toBe(50);
+  });
+
+  it('a pack that was last low does not hold the limit down (a renamed sensor)', async () => {
+    const ha = fakeHa({ v0: '3.35', v1: '3.38', registerA: 50 });
+    const tick = ticker();
+    await tick();
+    ha.v0 = 'unavailable';
+    expect(await tick(12)).toMatchObject({ status: 'ok', reason: 'at_max', missingPacks: ['B0'] });
+    expect(ha.registerA).toBe(400);
+  });
+
+  it('holds for a pack that was never seen, also after a dropped reading of the other one', async () => {
+    const ha = fakeHa({ v0: 'unknown', registerA: 50 });
+    const r = await ticker()(12);
+    expect(ha.registerA).toBe(50);
+    expect(r).toMatchObject({ status: 'restore_blocked' });
+    expect(r.reason).toBe('restore held: no valid cell voltage from B0 (never seen)');
+  });
+
+  it('a battery without a cell-voltage sensor is not a pack to wait for', async () => {
+    const ha = fakeHa({ registerA: 50 });
+    const over = { essConfig: {
+      batteries: [{ name: 'B0', maxCellVoltageEntity: 'sensor.v0' }, { name: 'B1' }],
+      system: { maxChargeCurrentEntity: 'number.cc' },
+    } };
+    for (let i = 0; i < 12; i++) await runBatteryChargeTick(NOW + i * 10_000, settings(over));
+    expect(ha.registerA).toBe(400);
+    expect(getBatteryChargeStatus().missingPacks).toEqual([]);
+  });
+
+  it('names an explicitly configured source by its entity', async () => {
+    const ha = fakeHa({ v0: 'unknown', registerA: 50 });
+    const r = await ticker({ maxCellVoltageEntities: ['sensor.v0', 'sensor.v1'] })(12);
+    expect(ha.registerA).toBe(50);
+    expect(r.missingPacks).toEqual(['sensor.v0']);
+  });
+
+  it('still lowers on partial data, and an impossible reading cannot hide a high pack', async () => {
+    const ha = fakeHa();
+    const tick = ticker();
+    await tick();
+    ha.v0 = '9.99';
+    ha.v1 = '3.55';
+    await tick();
+    expect(ha.registerA).toBe(180);
+    ha.v1 = '3.66';
+    await tick();
+    expect(ha.registerA).toBe(0);
+  });
+
+  it('a ladder edit does not raise the current while a high pack is missing', async () => {
+    const ha = fakeHa({ v0: '3.45', v1: '3.45', registerA: 50 });
+    await runBatteryChargeTick(NOW, settings());
+    ha.v0 = 'unavailable';
+    const r = await runBatteryChargeTick(NOW + 60_000, settings({}, { currentLevels: [400, 100, 0] }));
+    expect(r.status).toBe('restore_blocked');
+    expect(callHaService).not.toHaveBeenCalled();
+  });
+
+  it('remembers the last reading across a settings save, not across a switch-off', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const ha = fakeHa({ v0: '3.35', v1: '3.35', registerA: 50 });
+      startBatteryChargeController(settings({}, { enabled: false }));
+      startBatteryChargeController(settings());
+      await vi.advanceTimersByTimeAsync(0);
+      ha.v0 = 'unavailable';
+      startBatteryChargeController(settings());
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(ha.registerA).toBe(400);
+
+      startBatteryChargeController(settings({}, { enabled: false }));
+      await vi.advanceTimersByTimeAsync(0);
+      ha.registerA = 50;
+      startBatteryChargeController(settings());
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(ha.registerA).toBe(50);
+      expect(getBatteryChargeStatus().reason).toMatch(/never seen/);
+    } finally {
+      startBatteryChargeController(settings({}, { enabled: false }));
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it('a switch-off right after an unconfirmed 0 A still puts the top rung back', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const ha = fakeHa({ v0: '3.66' });
+      ha.available = false;
+      startBatteryChargeController(settings());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calledValues()).toEqual([0]);
+      ha.available = true;
+      ha.registerA = 0; // it did arrive
+      startBatteryChargeController(settings({}, { enabled: false }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ha.registerA).toBe(400);
+    } finally {
+      stopBatteryChargeController();
+      vi.useRealTimers();
+    }
   });
 });

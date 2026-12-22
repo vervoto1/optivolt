@@ -572,6 +572,10 @@
     </div>
   </header>
 
+  <!-- A settings save that was refused or failed: outside the tabs, so it shows on each of them -->
+  <div id="save-status" role="alert" hidden
+    class="fixed inset-x-0 bottom-0 z-50 bg-red-600 px-4 py-3 text-center text-sm font-medium text-white"></div>
+
   <!-- Main -->
   <main id="panel-optimizer" role="tabpanel" aria-labelledby="tab-optimizer"
     class="mx-auto w-full max-w-7xl px-4 py-8 grid gap-6 lg:grid-cols-3">
@@ -1692,6 +1696,11 @@
               <span class="toggle-knob"></span>
               <span class="text-sm text-slate-600 dark:text-slate-400">Write to Victron</span>
             </label>
+            <label class="block text-sm">
+              <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Alarm on your phone (notify service)</span>
+              <input id="plan-alarm-notify-service" type="text" placeholder="notify.mobile_app_phone" autocapitalize="none" spellcheck="false" class="form-input" data-settings-input data-no-autosolve />
+              <span class="mt-1 block text-xs text-slate-400 dark:text-slate-500">Also sends a phone message when planning stops and when it works again. Leave empty for only the notification in Home Assistant.</span>
+            </label>
           </div>
         </section>
 
@@ -2379,15 +2388,15 @@
             <div class="grid grid-cols-2 gap-3">
               <label class="block text-sm">
                 <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Emergency voltage (V)</span>
-                <input type="number" id="bcc-emergency" min="2" max="4.5" step="0.01" class="form-input" data-settings-input>
+                <input type="number" id="bcc-emergency" min="2.5" max="3.65" step="0.01" class="form-input" data-settings-input>
               </label>
               <label class="block text-sm">
                 <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Reduce voltage (V)</span>
-                <input type="number" id="bcc-reduce" min="2" max="4.5" step="0.01" class="form-input" data-settings-input>
+                <input type="number" id="bcc-reduce" min="2.5" max="3.65" step="0.01" class="form-input" data-settings-input>
               </label>
               <label class="block text-sm">
                 <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Restore voltage (V)</span>
-                <input type="number" id="bcc-restore" min="2" max="4.5" step="0.01" class="form-input" data-settings-input>
+                <input type="number" id="bcc-restore" min="2.5" max="3.65" step="0.01" class="form-input" data-settings-input>
               </label>
               <label class="block text-sm">
                 <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Stabilization (s)</span>
@@ -2504,7 +2513,7 @@
               </select>
               <input id="ev-departure-time" type="time" class="form-input flex-1 min-w-0 mt-0 rounded-l-none" step="900" data-settings-input />
             </div>
-            <span class="mt-1 block text-xs text-slate-500 dark:text-slate-400">Leave the time empty to just charge to target by the end of the plan.</span>
+            <span class="mt-1 block text-xs text-slate-500 dark:text-slate-400">Repeats every day. Tomorrow only skips a time that is still to come on the day you set it. Leave the time empty to just charge to target by the end of the plan.</span>
           </label>
           <label class="block text-sm">
             <span class="block text-xs font-medium text-slate-400 dark:text-slate-500 mb-1 tracking-wide">Target SoC (%)</span>

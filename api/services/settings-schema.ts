@@ -34,6 +34,7 @@ import {
   expectEnum,
   expectFiniteNumber,
   expectString,
+  type JsonRecord,
 } from './schema-validators.ts';
 
 export type SettingsPatch = Partial<Settings> & {
@@ -130,8 +131,13 @@ export const EXTENDED_HORIZON_LIMITS = {
   refreshMinutes: { min: 30, max: 600 },
 } as const;
 const EXTENDED_HORIZON_MODES = ['off', 'collect', 'on'] as const;
+/** A notify service, with or without the `notify.` in front. */
+const NOTIFY_SERVICE = /^(?:notify\.)?([a-z0-9_]+)$/;
 const HA_WS_URL = /^wss?:\/\/[^/]+(?::\d+)?\/api\/websocket\/?$/i;
 const MAX_SAFE_SHORE_A = 25;
+const SHORE_LIMIT_RANGE: LimitRange = { min: 0, max: MAX_SAFE_SHORE_A, unit: 'A' };
+/** The charge limiter's thresholds, per LiFePO4 cell (charged to at most 3.65 V). */
+const LIMITER_VOLTAGE_RANGE: LimitRange = { min: 2.5, max: 3.65, unit: 'V' };
 
 const NUMERIC_FIELDS: (keyof Settings)[] = [
   'stepSize_m', 'batteryCapacity_Wh', 'minSoc_percent', 'maxSoc_percent',
@@ -249,6 +255,69 @@ export function mergeSettings(base: Settings, patch: SettingsPatch): Settings {
   return merged;
 }
 
+/**
+ * The key of an out-of-order low/high pair to name in the refusal of a save: the one whose
+ * value `patch` changes (the low one when it changes both), else one it carries. Null when
+ * it carries neither, or when nothing is being saved: the pair is then repaired.
+ */
+function blamedKey<K extends string>(
+  low: K,
+  high: K,
+  values: Partial<Record<K, unknown>>,
+  patch: JsonRecord | undefined,
+  previous: Partial<Record<K, unknown>> | undefined,
+): K | null {
+  if (!patch) return null;
+  const carried = [low, high].filter(key => Object.prototype.hasOwnProperty.call(patch, key) && patch[key] !== undefined);
+  const changed = carried.find(key => previous == null || previous[key] !== values[key]);
+  return changed ?? carried[0] ?? null;
+}
+
+interface LimitRange {
+  min: number;
+  max: number;
+  unit: string;
+}
+
+/**
+ * Refuse a save (400 naming the field) whose limits cannot be meant: outside `range`, or
+ * not strictly ascending in the order of `keys`. Clamping and sorting them instead would
+ * store a typo as a different, valid-looking limit (3.5 V typed as 35 moved the emergency
+ * stop). Only keys the patch carries are refused, so a stored file always loads and a
+ * patch that leaves the limits alone (e.g. switching the feature off) always saves; the
+ * caller repairs those as before.
+ */
+function refuseImpossibleLimits<K extends string>(
+  block: 'batteryChargeControl' | 'shoreOptimizer',
+  values: Record<K, unknown>,
+  keys: readonly K[],
+  { min, max, unit }: LimitRange,
+  { savingPatch, previous }: NormalizeSettingsOptions,
+): void {
+  const patch = savingPatch?.[block];
+  if (!isObject(patch)) return;
+
+  const limits = {} as Record<K, number>;
+  for (const key of keys) {
+    limits[key] = expectFiniteNumber(values[key], `${block}.${key}`);
+    if (patch[key] !== undefined && (limits[key] < min || limits[key] > max)) {
+      throw new HttpError(400, `${block}.${key} (${limits[key]}) must be between ${min} and ${max} ${unit}`);
+    }
+  }
+  const stored = previous?.[block] as Partial<Record<K, unknown>> | undefined;
+  for (const [i, high] of keys.entries()) {
+    const low = keys[i - 1];
+    if (low === undefined || limits[low] < limits[high]) continue;
+    const blamed = blamedKey(low, high, limits, patch, stored);
+    if (blamed === low) {
+      throw new HttpError(400, `${block}.${low} (${limits[low]}) must be below ${block}.${high} (${limits[high]})`);
+    }
+    if (blamed === high) {
+      throw new HttpError(400, `${block}.${high} (${limits[high]}) must be above ${block}.${low} (${limits[low]})`);
+    }
+  }
+}
+
 type OrderedPairKey = 'minSoc_percent' | 'maxSoc_percent' | 'evMinChargeCurrent_A' | 'evMaxChargeCurrent_A';
 
 /**
@@ -269,17 +338,9 @@ function orderPair(
   const min = s[minKey];
   const max = s[maxKey];
   if (max >= min) return;
-  const { savingPatch, previous } = options;
-  if (savingPatch) {
-    const has = (key: string) => Object.prototype.hasOwnProperty.call(savingPatch, key) && savingPatch[key] !== undefined;
-    const changes = (key: OrderedPairKey) => has(key) && (previous == null || previous[key] !== s[key]);
-    const minError = () => new HttpError(400, `${minKey} (${min}) must not be above ${maxKey} (${max})`);
-    const maxError = () => new HttpError(400, `${maxKey} (${max}) must not be below ${minKey} (${min})`);
-    if (changes(minKey)) throw minError();
-    if (changes(maxKey)) throw maxError();
-    if (has(minKey)) throw minError();
-    if (has(maxKey)) throw maxError();
-  }
+  const blamed = blamedKey(minKey, maxKey, s, options.savingPatch, options.previous);
+  if (blamed === minKey) throw new HttpError(400, `${minKey} (${min}) must not be above ${maxKey} (${max})`);
+  if (blamed === maxKey) throw new HttpError(400, `${maxKey} (${max}) must not be below ${minKey} (${min})`);
   s[minKey] = max;
   s[maxKey] = min;
 }
@@ -287,7 +348,8 @@ function orderPair(
 export interface NormalizeSettingsOptions {
   /**
    * The POST /settings patch being saved. With it, a min/max pair the patch
-   * inverts is rejected (400) rather than swapped; see orderPair.
+   * inverts and limits it sets to impossible values are rejected (400) rather than
+   * repaired; see orderPair and refuseImpossibleLimits.
    */
   savingPatch?: Record<string, unknown>;
   /**
@@ -366,11 +428,15 @@ export function normalizeSettings(settings: Settings, options: NormalizeSettings
   normalized.evPlugSensor = String(normalized.evPlugSensor ?? '').trim();
   normalized.evDepartureTime = normalizeDepartureTime(normalized.evDepartureTime);
   normalized.evDepartureDay = normalized.evDepartureDay === 'today' ? 'today' : 'tomorrow';
+  if (!Number.isFinite(normalized.evDepartureSetAtMs)) delete normalized.evDepartureSetAtMs;
 
   normalizeEvNativeSettings(normalized);
 
   if (normalized.autoCalculate) {
     normalized.autoCalculate = normalizeAutoCalculate(normalized.autoCalculate);
+  }
+  if (normalized.planAlarmNotifyService !== undefined) {
+    normalized.planAlarmNotifyService = parseNotifyService(normalized.planAlarmNotifyService) ?? '';
   }
   if (normalized.haPriceConfig) {
     normalized.haPriceConfig = normalizeHaPriceConfig(normalized.haPriceConfig);
@@ -379,7 +445,7 @@ export function normalizeSettings(settings: Settings, options: NormalizeSettings
     normalized.dessPriceRefresh = normalizeDessPriceRefresh(normalized.dessPriceRefresh);
   }
   if (normalized.shoreOptimizer) {
-    normalized.shoreOptimizer = normalizeShoreOptimizer(normalized.shoreOptimizer);
+    normalized.shoreOptimizer = normalizeShoreOptimizer(normalized.shoreOptimizer, options);
   }
   if (normalized.pvCurtailment) {
     normalized.pvCurtailment = normalizePvCurtailment(normalized.pvCurtailment);
@@ -394,7 +460,7 @@ export function normalizeSettings(settings: Settings, options: NormalizeSettings
     normalized.cvPhase = normalizeCvPhase(normalized.cvPhase);
   }
   if (normalized.batteryChargeControl) {
-    normalized.batteryChargeControl = normalizeBatteryChargeControl(normalized.batteryChargeControl);
+    normalized.batteryChargeControl = normalizeBatteryChargeControl(normalized.batteryChargeControl, options);
   }
   if (normalized.batteryBalanceControl) {
     normalized.batteryBalanceControl = normalizeBatteryBalanceControl(normalized.batteryBalanceControl);
@@ -519,6 +585,19 @@ function normalizeAutoCalculate(autoCalculate: AutoCalculateConfig): AutoCalcula
   };
 }
 
+/**
+ * The full service name (`notify.mobile_app_phone`), '' when empty, or null when
+ * it cannot be one. `notify.send_message` exists in Home Assistant but needs an
+ * entity as well, so every message sent with only its name would be refused.
+ */
+function parseNotifyService(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  if (name === '') return '';
+  const service = NOTIFY_SERVICE.exec(name)?.[1];
+  return service === undefined || service === 'send_message' ? null : `notify.${service}`;
+}
+
 function normalizeHaPriceConfig(haPriceConfig: HaPriceConfig): HaPriceConfig {
   assertObject(haPriceConfig, 'haPriceConfig');
   const priceInterval = Math.round(expectFiniteNumber(haPriceConfig.priceInterval, 'haPriceConfig.priceInterval'));
@@ -557,8 +636,13 @@ function normalizeDessPriceRefresh(dessPriceRefresh: DessPriceRefreshConfig): De
   };
 }
 
-function normalizeShoreOptimizer(shoreOptimizer: ShoreOptimizerConfig): ShoreOptimizerConfig {
+function normalizeShoreOptimizer(
+  shoreOptimizer: ShoreOptimizerConfig,
+  options: NormalizeSettingsOptions,
+): ShoreOptimizerConfig {
   assertObject(shoreOptimizer, 'shoreOptimizer');
+  // Strict on min < max: a cleared maximum arrives as 0 A.
+  refuseImpossibleLimits('shoreOptimizer', shoreOptimizer, ['minShoreA', 'maxShoreA'], SHORE_LIMIT_RANGE, options);
 
   let minShoreA = Math.max(0, Math.min(
     MAX_SAFE_SHORE_A,
@@ -758,8 +842,19 @@ function clampCellVoltage(value: unknown, label: string): number {
   return Math.max(1.5, Math.min(4.5, expectFiniteNumber(value, label)));
 }
 
-function normalizeBatteryChargeControl(cfg: BatteryChargeControlConfig): BatteryChargeControlConfig {
+/** Repair a stored limiter voltage: into the LiFePO4 range, so 4.5 V cannot disable the emergency stop. */
+function clampLimiterVoltage(value: unknown, label: string): number {
+  return Math.max(LIMITER_VOLTAGE_RANGE.min, Math.min(LIMITER_VOLTAGE_RANGE.max, expectFiniteNumber(value, label)));
+}
+
+function normalizeBatteryChargeControl(
+  cfg: BatteryChargeControlConfig,
+  options: NormalizeSettingsOptions,
+): BatteryChargeControlConfig {
   assertObject(cfg, 'batteryChargeControl');
+  refuseImpossibleLimits(
+    'batteryChargeControl', cfg, ['restoreVoltage', 'reduceVoltage', 'emergencyVoltage'], LIMITER_VOLTAGE_RANGE, options,
+  );
 
   if (!Array.isArray(cfg.currentLevels)) {
     throw new HttpError(400, 'batteryChargeControl.currentLevels must be an array');
@@ -774,11 +869,11 @@ function normalizeBatteryChargeControl(cfg: BatteryChargeControlConfig): Battery
   // emergency branch always commands zero current regardless of configured levels.
   const currentLevels = [...new Set([...levels, 0])].sort((a, b) => b - a);
 
-  // Enforce restore < reduce < emergency by sorting the three voltages ascending.
+  // A stored file is repaired: restore <= reduce <= emergency, by sorting the three.
   const [restoreVoltage, reduceVoltage, emergencyVoltage] = [
-    clampCellVoltage(cfg.restoreVoltage, 'batteryChargeControl.restoreVoltage'),
-    clampCellVoltage(cfg.reduceVoltage, 'batteryChargeControl.reduceVoltage'),
-    clampCellVoltage(cfg.emergencyVoltage, 'batteryChargeControl.emergencyVoltage'),
+    clampLimiterVoltage(cfg.restoreVoltage, 'batteryChargeControl.restoreVoltage'),
+    clampLimiterVoltage(cfg.reduceVoltage, 'batteryChargeControl.reduceVoltage'),
+    clampLimiterVoltage(cfg.emergencyVoltage, 'batteryChargeControl.emergencyVoltage'),
   ].sort((a, b) => a - b);
 
   const result: BatteryChargeControlConfig = {
@@ -1051,6 +1146,13 @@ export function validateSettingsPatch(patch: Record<string, unknown>): void {
   const { min, max } = REBALANCE_HOLD_HOURS_LIMITS;
   if (typeof holdHours === 'number' && Number.isFinite(holdHours) && (holdHours < min || holdHours > max)) {
     throw new HttpError(400, `rebalanceHoldHours must be a number between ${min} and ${max}`);
+  }
+
+  // Refused here, but emptied by normalizeSettings when it is already on disk: a
+  // bad name must not stop the settings from loading.
+  if (has('planAlarmNotifyService') && parseNotifyService(patch.planAlarmNotifyService) === null) {
+    throw new HttpError(400, 'planAlarmNotifyService must be empty or a notify service such as notify.mobile_app_phone '
+      + '(small letters, digits and _; not notify.send_message)');
   }
 
   if (has('exportTariff')) validateExportTariffPatch(patch.exportTariff);
