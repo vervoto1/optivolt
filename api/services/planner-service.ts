@@ -160,6 +160,8 @@ export interface ComputePlanResult {
   rebalanceNudge: RebalanceNudge;
   /** Wall-clock time the plan was computed — the actuator's plan-freshness check. */
   computedAtMs: number;
+  /** The EV "ready by" deadline the plan was made for (null: none set). The web page draws this one. */
+  evDeadlineMs: number | null;
 }
 
 /**
@@ -772,7 +774,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
   // calibration. Rebuilding it here used to drop the last two on every
   // soc=mqtt plan.
   const solverInputs = await getSolverInputs({ readLiveSoc: readMqttSocForPlan });
-  const { timing, evState } = solverInputs;
+  const { timing, evState, evDeadlineMs } = solverInputs;
   let { cfg, data, settings } = solverInputs;
 
   // A just-completed hold cycle solves like any rebalance-free plan
@@ -893,7 +895,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
 
   const rebalanceNudge = getRebalanceNudge(data);
 
-  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now() };
+  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs };
 
   // Only an Optimal solve may become the plan the hardware loops act on.
   // parseSolution has already rejected results with no usable solution; what
@@ -923,7 +925,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
         settings,
         data,
         timing.startMs,
-        { pluggedIn: true, soc_percent: liveSoc, targetSoc_percent: evState.targetSoc_percent },
+        { ...evState, pluggedIn: true },
       );
       if (previewCfg.ev) {
         // Same solve policy as the main plan (pinned-hold fallback; a throwing

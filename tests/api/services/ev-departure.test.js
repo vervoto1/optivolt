@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveDepartureMs } from '../../../api/services/ev-departure.ts';
+import { resolveDepartureMs, resolveEvDeadlineMs } from '../../../api/services/ev-departure.ts';
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -32,18 +32,10 @@ describe('resolveDepartureMs', () => {
     expect(resolveDepartureMs(hhmm(target), 'today', NOW)).toBe(target);
   });
 
-  it('resolves an already-past time-of-day today to that past instant', () => {
-    // The resolver does not roll a past "today" forward — the caller treats a
-    // past instant as "no deadline". Verify it returns the elapsed instant.
+  it('resolves an already-past time-of-day to its next occurrence, for either day selector', () => {
     const past = NOW - 2 * HOUR;
-    expect(resolveDepartureMs(hhmm(past), 'today', NOW)).toBe(past);
-  });
-
-  it('puts the tomorrow selector exactly one day after the today selector', () => {
-    const target = NOW + 2 * HOUR;
-    const today = resolveDepartureMs(hhmm(target), 'today', NOW);
-    const tomorrow = resolveDepartureMs(hhmm(target), 'tomorrow', NOW);
-    expect(tomorrow - today).toBe(DAY);
+    expect(resolveDepartureMs(hhmm(past), 'today', NOW)).toBe(past + DAY);
+    expect(resolveDepartureMs(hhmm(past), 'tomorrow', NOW)).toBe(past + DAY);
   });
 
   it('defaults a missing day selector to "today"', () => {
@@ -56,5 +48,84 @@ describe('resolveDepartureMs', () => {
     const expected = new Date(legacy).getTime();
     expect(resolveDepartureMs(legacy, 'tomorrow', NOW)).toBe(expected);
     expect(resolveDepartureMs(legacy, 'today', NOW)).toBe(expected);
+  });
+});
+
+// Wall-clock instants in the server's zone (vitest runs in Europe/Amsterdam).
+// December 2026: the 21st is a Monday.
+const at = (y, mo, d, h = 0, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime();
+const MON = 21, TUE = 22, WED = 23;
+const dec = (d, h, mi) => at(2026, 12, d, h, mi);
+
+describe('resolveDepartureMs — a standing daily deadline', () => {
+  it.each([
+    ['saved days ago, Monday evening', dec(18, 12, 0), dec(MON, 18, 0), dec(TUE, 9, 0)],
+    ['saved days ago, just before midnight', dec(18, 12, 0), dec(TUE, 0, 0) - 1, dec(TUE, 9, 0)],
+    ['saved days ago, exactly midnight', dec(18, 12, 0), dec(TUE, 0, 0), dec(TUE, 9, 0)],
+    ['saved days ago, half past midnight', dec(18, 12, 0), dec(TUE, 0, 30), dec(TUE, 9, 0)],
+    ['a millisecond before the deadline', dec(18, 12, 0), dec(TUE, 9, 0) - 1, dec(TUE, 9, 0)],
+    ['exactly at the deadline', dec(18, 12, 0), dec(TUE, 9, 0), dec(WED, 9, 0)],
+    ['a minute past the deadline', dec(18, 12, 0), dec(TUE, 9, 1), dec(WED, 9, 0)],
+    ['saved this morning before 09:00, minutes later', dec(TUE, 7, 0), dec(TUE, 7, 5), dec(WED, 9, 0)],
+    ['saved this morning, after the 09:00 it skipped', dec(TUE, 7, 0), dec(TUE, 9, 1), dec(WED, 9, 0)],
+    ['saved yesterday morning, after midnight', dec(TUE, 7, 0), dec(WED, 0, 30), dec(WED, 9, 0)],
+    ['saved just before midnight, just after it', dec(MON, 23, 59), dec(TUE, 0, 1), dec(TUE, 9, 0)],
+    ['no stored moment (upgrade), evening', undefined, dec(MON, 18, 0), dec(TUE, 9, 0)],
+    ['no stored moment (upgrade), early morning', undefined, dec(TUE, 0, 30), dec(TUE, 9, 0)],
+  ])('"tomorrow 09:00": %s', (_name, setAtMs, nowMs, expected) => {
+    expect(resolveDepartureMs('09:00', 'tomorrow', nowMs, setAtMs)).toBe(expected);
+  });
+
+  it.each([
+    ['saved in the evening', dec(MON, 20, 0), dec(MON, 20, 5), dec(TUE, 9, 0)],
+    ['saved in the evening, after midnight', dec(MON, 20, 0), dec(TUE, 0, 30), dec(TUE, 9, 0)],
+    ['saved this morning before 09:00', dec(TUE, 7, 0), dec(TUE, 7, 5), dec(TUE, 9, 0)],
+    ['a minute past the deadline', dec(TUE, 7, 0), dec(TUE, 9, 1), dec(WED, 9, 0)],
+    ['no stored moment (upgrade)', undefined, dec(MON, 18, 0), dec(TUE, 9, 0)],
+  ])('"today 09:00": %s', (_name, setAtMs, nowMs, expected) => {
+    expect(resolveDepartureMs('09:00', 'today', nowMs, setAtMs)).toBe(expected);
+  });
+
+  it('ignores a stored moment that a save up to now cannot have produced', () => {
+    // A clock that was once wrong must not push the deadline out for years.
+    expect(resolveDepartureMs('09:00', 'tomorrow', dec(MON, 18, 0), at(2031, 1, 1))).toBe(dec(TUE, 9, 0));
+    expect(resolveDepartureMs('09:00', 'tomorrow', dec(MON, 18, 0), NaN)).toBe(dec(TUE, 9, 0));
+    // A plan is built for the start of its slot, minutes before a save in that slot.
+    expect(resolveDepartureMs('09:00', 'tomorrow', dec(TUE, 7, 0), dec(TUE, 7, 5))).toBe(dec(WED, 9, 0));
+  });
+
+  it('leaves an absolute date-time alone, whatever the stored moment', () => {
+    expect(resolveDepartureMs('2026-12-22T08:00', 'tomorrow', dec(WED, 9, 0), dec(WED, 7, 0))).toBe(dec(TUE, 8, 0));
+  });
+
+  it('keeps the wall-clock time across the spring clock change (29 March 2026)', () => {
+    const NINE_CEST = Date.parse('2026-03-29T07:00:00Z');
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 3, 28, 18, 0), at(2026, 3, 1))).toBe(NINE_CEST);
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 3, 29, 0, 30), at(2026, 3, 1))).toBe(NINE_CEST);
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 3, 28, 7, 5), at(2026, 3, 28, 7, 0))).toBe(NINE_CEST);
+    // 02:30 does not exist that night: 03:30 CEST. The day after it is 02:30 again.
+    const MOVED = Date.parse('2026-03-29T01:30:00Z');
+    expect(resolveDepartureMs('02:30', 'today', at(2026, 3, 28, 23, 0))).toBe(MOVED);
+    expect(resolveDepartureMs('02:30', 'today', MOVED)).toBe(Date.parse('2026-03-30T00:30:00Z'));
+  });
+
+  it('keeps the wall-clock time across the autumn clock change (25 October 2026)', () => {
+    const NINE_CET = Date.parse('2026-10-25T08:00:00Z');
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 10, 24, 18, 0), at(2026, 10, 1))).toBe(NINE_CET);
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 10, 25, 0, 30), at(2026, 10, 1))).toBe(NINE_CET);
+    expect(resolveDepartureMs('09:00', 'tomorrow', at(2026, 10, 24, 7, 5), at(2026, 10, 24, 7, 0))).toBe(NINE_CET);
+    // 02:30 comes twice: the first one counts, the second is not another deadline.
+    const FIRST = Date.parse('2026-10-25T00:30:00Z');
+    expect(resolveDepartureMs('02:30', 'today', at(2026, 10, 24, 23, 0))).toBe(FIRST);
+    expect(resolveDepartureMs('02:30', 'today', FIRST + 30 * 60_000)).toBe(Date.parse('2026-10-26T01:30:00Z'));
+  });
+});
+
+describe('resolveEvDeadlineMs', () => {
+  it('reads the time, the day and the stored moment from the settings', () => {
+    const settings = { evDepartureTime: '09:00', evDepartureDay: 'tomorrow', evDepartureSetAtMs: dec(TUE, 7, 0) };
+    expect(resolveEvDeadlineMs(settings, dec(TUE, 7, 5))).toBe(dec(WED, 9, 0));
+    expect(resolveEvDeadlineMs({ ...settings, evDepartureSetAtMs: undefined }, dec(TUE, 7, 5))).toBe(dec(TUE, 9, 0));
+    expect(resolveEvDeadlineMs({ ...settings, evDepartureTime: '' }, dec(TUE, 7, 5))).toBeNull();
   });
 });

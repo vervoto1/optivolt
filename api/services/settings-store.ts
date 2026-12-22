@@ -103,17 +103,24 @@ export async function saveSettings(settings: Settings): Promise<void> {
  * freshly loaded (normalised) settings and returns what to persist, or
  * `null` to leave the file untouched; the persisted (normalised) value is returned. A
  * throwing `mutate` (a 400 from `normalizeSettings`) rejects without writing.
+ *
+ * `evDepartureSetAtMs` is set here and nowhere else: to now when the "ready
+ * by" time or day changes, else to the stored value, whatever `mutate` returns.
  */
 export async function updateSettings(
   mutate: (current: Settings) => Settings | null,
 ): Promise<Settings | null> {
   return withJsonLock(SETTINGS_PATH, async () => {
-    const next = mutate(await loadSettings());
+    const current = await loadSettings();
+    const { evDepartureTime, evDepartureDay, evDepartureSetAtMs } = current;
+    const next = mutate(current);
     if (!next) return null;
     // Return what was written, not the raw mutate output: callers hand it on
     // (the VRM refresh replies with it), and an unnormalised copy could show
     // an unrounded value or an inverted min/max pair the file does not hold.
     const written = normalizeSettings(next);
+    const departureChanged = written.evDepartureTime !== evDepartureTime || written.evDepartureDay !== evDepartureDay;
+    written.evDepartureSetAtMs = departureChanged ? Date.now() : evDepartureSetAtMs;
     await writeJson(SETTINGS_PATH, written);
     return written;
   });

@@ -689,6 +689,13 @@ describe('settings-schema', () => {
       expect(s2.evMaxPrice_cents_per_kWh).toBe(-3);
     });
 
+    it('keeps a stored evDepartureSetAtMs and drops an unusable one', () => {
+      expect(normalizeSettings({ ...validSettings(), evDepartureSetAtMs: 1776060000000 }).evDepartureSetAtMs).toBe(1776060000000);
+      for (const bad of ['yesterday', '1776060000000', null, NaN]) {
+        expect(normalizeSettings({ ...validSettings(), evDepartureSetAtMs: bad })).not.toHaveProperty('evDepartureSetAtMs');
+      }
+    });
+
     describe('evDepartureTime normalization', () => {
       it('keeps a valid HH:MM time and zero-pads single-digit hours', () => {
         const s = normalizeSettings({ ...validSettings(), evDepartureTime: '7:05' });

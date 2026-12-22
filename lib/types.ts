@@ -113,6 +113,12 @@ export interface EvConfig {
    * length. Without a forecast part it changes nothing.
    */
   evDeferToForecast?: boolean;
+  /**
+   * Slots until a deadline past the published prices, where `evDepartureSlot`
+   * is capped at T + 1. Not read by buildLP: buildExtendedSolverConfig takes
+   * the departure from it, so the deadline is resolved once per plan.
+   */
+  evDeadlineSlot?: number;
 }
 
 /**
