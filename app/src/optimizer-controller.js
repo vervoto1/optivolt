@@ -7,6 +7,7 @@ import {
 import { renderTable } from "./table.js";
 import { debounce, effectiveTargetSoc } from "./utils.js";
 import { saveConfig } from "./config-store.js";
+import { showSaveStatus } from "./save-status.js";
 import { fetchLastPlan, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
 import {
@@ -357,22 +358,16 @@ export function createOptimizerController({ els, services = {} }) {
   // nothing to save).
   function savePendingConfig() {
     const run = saveChain.then(saveDirtySettings).then((settingsError) => {
-      showSaveResult(settingsError);
+      // On every tab: a refused field keeps the typed value, and the status line
+      // is on the Optimizer tab only. Goes away with the save that carries
+      // everything again.
+      showSaveStatus(els.saveStatus, "settings", settingsError);
       return settingsError;
     });
     // saveDirtySettings never rejects; this keeps the chain alive even if it
     // ever did, so one broken save cannot block every later one.
     saveChain = run.catch(keepSaveChainAlive);
     return run;
-  }
-
-  // Show a save that was refused or failed on every tab: a refused field keeps
-  // the typed value, and the status line is on the Optimizer tab only. The bar
-  // goes away with the save that carries everything again.
-  function showSaveResult(settingsError) {
-    if (!els.saveStatus) return;
-    els.saveStatus.textContent = settingsError == null ? "" : `Settings not saved: ${settingsError}`;
-    els.saveStatus.hidden = settingsError == null;
   }
 
   // POST the edited keys' current form values as a partial patch; the server

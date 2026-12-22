@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { getElements } from '../../app/src/ui-binding.js';
 import { hydrateUI } from '../../app/src/state.js';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
+import { initAdaptiveLearning } from '../../app/src/predictions/adaptive-learning.js';
+import { initAutoSelect } from '../../app/src/predictions/auto-select.js';
 import {
   mergeSettings, normalizeSettings, sanitizeSettingsResponse, validateSettingsPatch,
 } from '../../api/services/settings-schema.ts';
@@ -111,5 +113,64 @@ describe('a refused settings save on the real page', () => {
     await controller.persistConfig();
     expect(bar().hidden).toBe(true);
     expect(server.settings.idleDrain_W).toBe(55);
+  });
+});
+
+// Two cards on the Predictions tab post their settings themselves instead of through the
+// controller. A refusal there used to go to the console only, so the card looked saved.
+describe('the settings cards on the Predictions tab', () => {
+  let answer;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    answer = () => ({ ok: true, status: 200, text: async () => JSON.stringify({ settings: {} }) });
+    vi.stubGlobal('fetch', vi.fn(async (url, { method } = {}) => (method === 'POST'
+      ? answer(url)
+      : { ok: true, status: 200, text: async () => '{}' })));
+    await initAdaptiveLearning();
+    await initAutoSelect();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function edit(id, value) {
+    const el = document.getElementById(id);
+    el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(700);
+  }
+  const refuse = (error) => () => ({ ok: false, status: 400, text: async () => JSON.stringify({ error }) });
+
+  it.each([
+    ['adaptive-min-days', '5'],
+    ['autosel-window-days', '14'],
+  ])('%s: a refused save shows in the bar until it is saved', async (id, value) => {
+    answer = refuse('refused by the server');
+    await edit(id, value);
+    expect(bar().hidden).toBe(false);
+    expect(bar().textContent).toBe('Settings not saved: refused by the server');
+
+    answer = () => ({ ok: true, status: 200, text: async () => '{}' });
+    await edit(id, value);
+    expect(bar().hidden).toBe(true);
+    expect(bar().textContent).toBe('');
+  });
+
+  it('keeps a refusal on the bar while another form saves', async () => {
+    answer = refuse('card refused');
+    await edit('adaptive-min-days', '5');
+    const saved = controller.persistConfig();
+    await vi.advanceTimersByTimeAsync(1000);
+    await saved;
+    expect(bar().textContent).toBe('Settings not saved: card refused');
+
+    const typed = type('bccReduce', '35');
+    await vi.advanceTimersByTimeAsync(1000);
+    await typed;
+    expect(bar().textContent).toContain('card refused; batteryChargeControl.reduceVoltage (35)');
   });
 });

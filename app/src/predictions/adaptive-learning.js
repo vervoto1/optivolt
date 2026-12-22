@@ -6,6 +6,7 @@ import {
   triggerCalibration,
 } from '../api/api.js';
 import { debounce } from '../utils.js';
+import { showSaveStatus } from '../save-status.js';
 import { buildTimeAxisFromTimestamps, getBaseOptions, renderChart } from '../charts.js';
 import { createTooltipHandler, getChartAnimations, ttDivider, ttHeader, ttRow } from '../chart-tooltip.js';
 
@@ -58,11 +59,14 @@ async function saveAdaptiveLearning() {
   const mode = document.getElementById('adaptive-mode')?.value ?? 'suggest';
   const minDataDays = parseInt(document.getElementById('adaptive-min-days')?.value, 10) || 3;
 
+  let error = null;
   try {
     await saveStoredSettings({ adaptiveLearning: { enabled, mode, minDataDays } });
   } catch (err) {
     console.warn('Failed to save adaptive learning settings:', err.message);
+    error = err.message;
   }
+  showSaveStatus(document.getElementById('save-status'), 'adaptiveLearning', error);
 }
 
 async function renderSocAccuracy() {
