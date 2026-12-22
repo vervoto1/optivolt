@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.91 - 2026-12-22
+
+**After the update**
+
+- **Nothing to do.** No setting changes, and the charge limiter lowers the current exactly as before.
+
+**Battery**
+
+- **Switching the charge limiter off, or to dry run, no longer puts the full charge current on a high cell.** If the limiter was holding the current down, 400 A used to come back at once, also with a cell at 3.66 V. It now comes back once every battery pack is below the restore voltage. A missing pack that was last seen at or above it, or never, holds the current back, as for any step up.
+- **And the current does come back.** The one write at the switch-off was lost when the register was unavailable at that moment, and the battery stayed at 0 A. OptiVolt now reads the register back and tries again until it follows, after 5, 10, 20 seconds and so on, up to an hour.
+  - It stops when the register is at the top level, or when somebody else sets another value than the limiter left. Until then it writes nothing but the top level.
+  - A full battery can take hours to get below the restore voltage. The wait survives settings saves and restarts, including an update of the add-on (`battery-charge-release.json` in the data directory). A record that is damaged or has not been touched for a week is ignored.
+  - Switching the limiter on again ends the wait; the limiter then raises the current itself, step by step.
+  - The status line on **Settings → Battery** and `GET /battery` (new field `release`) say that the current is still limited and why: which pack, or that the register can't be read. Also while the limiter is off.
+- **A step up that gets lost is sent again.** Home Assistant answers "OK" and does nothing while the register entity is unavailable, so a lost step from 180 to 400 A left charging at 180 A for good. It is repeated after the stabilization time, under the same rules as any step up, and less and less often (at most once an hour) if the register never follows.
+  - A register that did follow and is lowered later by you or an automation is left alone, with the status `contention`, as before. If it can't be told which of the two happened, nothing is written either.
+
 ## 0.7.90 - 2026-12-22
 
 **After the update**
