@@ -8,6 +8,7 @@ app/lib/
 coverage/
 .omc/
 data/plan-history.json
+data/plan-status.json
 .superpowers/
 docs/superpowers/
 .codex

@@ -33,6 +33,7 @@
     "updateData": true,
     "writeToVictron": true
   },
+  "planAlarmNotifyService": "",
   "haPriceConfig": {
     "sensor": "",
     "todayAttribute": "today_hourly_prices",

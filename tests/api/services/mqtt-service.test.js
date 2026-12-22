@@ -37,6 +37,7 @@ const {
   readVictronSocPercent,
   readVictronSocLimits,
 } = await import('../../../api/services/mqtt-service.ts');
+const { getPlanStatus } = await import('../../../api/services/plan-status.ts');
 
 function makeRow(index, overrides = {}) {
   const baseMs = 1700000000000; // fixed base timestamp
@@ -176,6 +177,26 @@ describe('mqtt-service — schedule slot writing', () => {
     const firstSlotIdx = callOrder.findIndex(c => c.startsWith('writeSlot:'));
     expect(modeIdx).toBeGreaterThanOrEqual(0);
     expect(firstSlotIdx).toBeGreaterThan(modeIdx);
+  });
+});
+
+describe('mqtt-service — reporting the written schedule', () => {
+  it('reports the end of the last slot once every slot was accepted, and nothing otherwise', async () => {
+    mockGetSerial.mockResolvedValue('test-serial-123');
+    mockReadSetting.mockResolvedValue({ value: 4 });
+    mockWriteScheduleSlot.mockResolvedValue(undefined);
+    const before = getPlanStatus();
+    await setDynamicEssSchedule([], 48);
+    expect(getPlanStatus()).toEqual(before);
+
+    const rows = [100, 101, 102, 103].map(i => makeRow(i));
+    mockWriteScheduleSlot.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Timeout'));
+    await expect(setDynamicEssSchedule(rows, 3)).rejects.toThrow('Timeout');
+    expect(getPlanStatus()).toEqual(before);
+
+    await setDynamicEssSchedule(rows, 3);
+    expect(getPlanStatus().scheduleEndMs).toBe(rows[3].timestampMs); // three slots written
+    expect(getPlanStatus().lastWriteAtMs).toBeGreaterThan(0);
   });
 });
 

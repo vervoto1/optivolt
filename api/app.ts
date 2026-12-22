@@ -18,6 +18,7 @@ import shoreOptimizerRouter from './routes/shore-optimizer.ts';
 import batteryRouter from './routes/battery.ts';
 import { getAutoCalculateHealth } from './services/auto-calculate.ts';
 import { getPlanWriteChainHealth } from './services/planner-service.ts';
+import { getPlanStatus } from './services/plan-status.ts';
 
 // A plan/write run pending this long is wedged on an await that never settles.
 export const PLAN_WRITE_STUCK_MS = 10 * 60_000;
@@ -63,6 +64,12 @@ app.get('/health', (_req: Request, res: Response) => {
     return;
   }
   res.json({ message: 'Optivolt API is running.' });
+});
+
+// How planning is doing: last plan, last schedule write, schedule end, last error and
+// alarm. Always 200: unlike /health, nothing may restart the add-on because of it.
+app.get('/status', (_req: Request, res: Response) => {
+  res.json(getPlanStatus());
 });
 
 // The zone the server plans in (EV departure, price days, DESS price refresh).

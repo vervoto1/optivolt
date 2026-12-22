@@ -1,5 +1,6 @@
 import { VictronMqttClient, type JsonMessageHandler, type UnsubscribeJson } from '../../lib/victron-mqtt.ts';
 import { isPriceRefreshWindowActive } from './dess-price-refresh.ts';
+import { reportScheduleWritten } from './plan-status.ts';
 import type { PlanRowWithDess } from '../types.ts';
 
 let victronClient: VictronMqttClient | null = null;
@@ -166,6 +167,7 @@ export async function setDynamicEssSchedule(rows: PlanRowWithDess[], slotCount: 
 
   await Promise.all(tasks);
   console.log(`[mqtt] DESS schedule written (${nSlots} slots, serial: ${serial})`);
+  if (nSlots > 0) reportScheduleWritten(rows[nSlots - 1].timestampMs + stepSeconds * 1000);
 
   return { serial, slotsWritten: nSlots };
 }

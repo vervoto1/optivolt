@@ -131,6 +131,18 @@ automation:
 ### 1a. Built-in Auto-Calculate Timer
 OptiVolt can run calculations automatically on a configurable interval without any external automation. Enable it in **Settings → Auto-Calculate** and set the desired interval. When active, OptiVolt will periodically call the full pipeline (fetch VRM data → solve LP → optionally write to Victron) on its own. No HA automation or REST command trigger is required.
 
+### 1b. Alarm When Planning Stops
+While Auto-Calculate is on with **Write to Victron**, OptiVolt puts a notification in Home Assistant when
+
+- no plan has reached the inverter for 30 minutes (with an interval above 14 minutes: two intervals plus 2 minutes), or
+- the inverter has less than 6 hours of schedule left, usually because tomorrow's prices have not arrived. The schedule then ends at midnight, so this alarm comes just after 18:00.
+
+The notification says what stopped, since when, the last error and until when the inverter has a schedule. There is one per incident; it goes away by itself when planning works again. No alarm is raised in the first 15 minutes after a start (with an interval above 10 minutes: one interval plus 5 minutes), and none while Auto-Calculate or Write to Victron is off.
+
+For a message on your phone as well, enter a notify service such as `notify.mobile_app_phone` in **Settings → Auto-Calculate → Alarm on your phone**. It is sent once when the alarm starts and once when it is over. Home Assistant forgets its notifications when it restarts, so during an incident the phone message is the one that lasts.
+
+Outside the add-on this uses the Home Assistant URL and token from the settings; without a token the alarm is only logged.
+
 ### 2. Victron DESS Mode 4 (Automatic)
 OptiVolt automatically sets Dynamic ESS to **Mode 4** (Custom/Node-RED) via MQTT before writing schedules. This tells the VRM cloud to stop sending its own schedules, giving OptiVolt full local control of the inverter. Mode 4 does not persist across GX reboots, so OptiVolt checks and re-applies it on every schedule write.
 
@@ -331,6 +343,8 @@ Key services under `api/services/`:
 - `ha-ev-service.ts` — Reads EV charging schedule from Home Assistant REST API.
 - `ha-price-service.ts` — Reads electricity prices from Home Assistant sensor (e.g., GE Spot).
 - `auto-calculate.ts` — Internal timer that triggers calculations on a configurable interval.
+- `plan-status.ts` — The persisted status record: last plan that reached the inverter, last schedule write, schedule end, last error (`plan-error-text.ts` puts it in plain words).
+- `plan-alarm.ts` — Warns through Home Assistant when planning stops or the inverter's schedule runs out.
 - `plan-history-store.ts` — Persists plan snapshots (predicted SoC trajectories) for adaptive learning.
 - `soc-tracker.ts` — Samples actual battery SoC from MQTT and stores in a ring buffer.
 - `plan-accuracy-service.ts` — Compares predicted vs actual SoC to compute deviation metrics.
@@ -338,6 +352,7 @@ Key services under `api/services/`:
 
 The **UI** is static and calls the **Express API** on the same origin. Server-owned state lives in `DATA_DIR`:
 
+- `plan-status.json` stores the planning status record and the state of its alarm, so a restart does not reset the clock.
 - `settings.json` stores system, algorithm, Home Assistant, data-source, and EV settings.
 - `data.json` stores time-series data, current SoC, EV load, rebalance state, and manual prediction adjustments.
 - `prediction-config.json` stores load/PV prediction model configuration.
@@ -366,6 +381,7 @@ The **API** exposes:
   ```
 - `POST /calculate` — Builds and solves the LP with **HiGHS** from persisted settings/data. Optional body flags: `updateData` refreshes VRM series before solving, and `writeToVictron` attempts an MQTT DESS schedule write.
 - `GET /calculate/last` — Returns the cached last plan (same payload shape as `POST /calculate`, plus `computedAtMs`) without triggering a solve; 404 until a first plan has been computed. The web UI hydrates from this on page load so the dashboard renders instantly instead of waiting for a solve.
+- `GET /status` — How automatic planning is doing: `lastPlanAtMs` (last plan that reached the inverter), `lastWriteAtMs` (last schedule write), `scheduleEndMs`, `lastError` (`atMs`, `stage`, `message`), `alarm` (`sinceMs`, `reason`: `noPlan` or `shortSchedule`; `null` when all is well) and `watching` (automatic planning with writing to the inverter is on). Always 200; `/health` is separate and does not depend on it.
 - `POST /vrm/refresh-settings` — Fetches latest Dynamic ESS limits/settings from VRM and persists.
 - `GET /predictions/config` — Reads prediction configuration plus `isAddon`.
 - `POST /predictions/config` — Saves prediction configuration (merged into the stored config; only the keys you send are validated). `historicalPredictor.lookbackWeeks` must be an integer from 1 to 52, `activeType` one of `historical`/`fixed`/`temperature`, `dayFilter`/`aggregation` known values, `temperaturePredictor` `{ sensor, lookbackWeeks 1–8, dayFilter, bins 2–8 }`, and `sensors`/`derived`/`pvConfig` must be well-formed — anything else is a 400. Home Assistant URL/token are intentionally stored in `/settings`, not this file, and are stripped if sent.

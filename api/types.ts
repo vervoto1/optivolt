@@ -49,6 +49,8 @@ export interface Settings {
   haUrl: string;
   haToken: string;
   autoCalculate?: AutoCalculateConfig;
+  /** Notify service (`notify.<name>`) for a phone message when planning stops and works again. Empty = none. */
+  planAlarmNotifyService?: string;
   haPriceConfig?: HaPriceConfig;
   dessPriceRefresh?: DessPriceRefreshConfig;
   shoreOptimizer?: ShoreOptimizerConfig;
