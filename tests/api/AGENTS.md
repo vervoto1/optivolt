@@ -12,6 +12,7 @@ API integration tests using supertest against the Express app, plus service-leve
 | File | Description |
 |------|-------------|
 | `api.test.js` | GET /health, GET /settings, POST /calculate endpoint tests (123 lines) |
+| `access-guard.test.js` | Who may use the server: ingress, loopback, token, browsers, over real sockets |
 | `custom-data.test.js` | GET/POST /data: key allowlist, DataSource gating, validation (135 lines) |
 | `predictions.test.js` | /predictions/*: config, validate, forecast endpoints (196 lines) |
 | `services/planner-service.test.js` | Rebalancing state machine: startMs lifecycle (105 lines) |

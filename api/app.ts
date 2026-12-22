@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 
 import { HttpError, toHttpError } from './http-errors.ts';
+import { accessGuard } from './access-guard.ts';
 import calculateRouter from './routes/calculate.ts';
 import settingsRouter from './routes/settings.ts';
 import dataRouter from './routes/data.ts';
@@ -27,6 +28,8 @@ app.disable('x-powered-by');
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const staticDir = join(__dirname, '../app');
 
+// Before express.json(): the body of a refused request must never be parsed.
+app.use(accessGuard);
 app.use(express.json({ limit: '1mb' }));
 
 app.use('/calculate', calculateRouter);
