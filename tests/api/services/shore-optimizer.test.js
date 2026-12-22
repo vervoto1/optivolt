@@ -44,7 +44,7 @@ function makeSettings(overrides = {}) {
       maxShoreA: 25,
       minChargingPowerW: 200,
       gateOnDessSchedule: true,
-      portalId: 'c0619ab6bd28',
+      portalId: 'c0619ab00000',
       multiInstance: 6,
       acInputIndex: 1,
       mpptInstance: 0,
@@ -91,19 +91,19 @@ describe('shore-optimizer service', () => {
     await flushPromises();
 
     expect(subscribeVictronJson).toHaveBeenCalledWith(
-      'N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit',
+      'N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit',
       expect.any(Function),
-      { requestTopic: 'R/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit' },
+      { requestTopic: 'R/c0619ab00000/multi/6/Ac/In/1/CurrentLimit' },
     );
     expect(subscribeVictronJson).toHaveBeenCalledWith(
-      'N/c0619ab6bd28/battery/512/Dc/0/Power',
+      'N/c0619ab00000/battery/512/Dc/0/Power',
       expect.any(Function),
-      { requestTopic: 'R/c0619ab6bd28/battery/512/Dc/0/Power' },
+      { requestTopic: 'R/c0619ab00000/battery/512/Dc/0/Power' },
     );
     expect(subscribeVictronJson).toHaveBeenCalledWith(
-      'N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode',
+      'N/c0619ab00000/multi/6/Pv/0/MppOperationMode',
       expect.any(Function),
-      { requestTopic: 'R/c0619ab6bd28/multi/6/Pv/0/MppOperationMode' },
+      { requestTopic: 'R/c0619ab00000/multi/6/Pv/0/MppOperationMode' },
     );
   });
 
@@ -111,16 +111,16 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(writeVictronSetting).toHaveBeenCalledWith(
       'multi/6/Ac/In/1/CurrentLimit',
       10.5,
-      { serial: 'c0619ab6bd28' },
+      { serial: 'c0619ab00000' },
     );
   });
 
@@ -128,16 +128,16 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 1);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 1);
 
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(writeVictronSetting).toHaveBeenCalledWith(
       'multi/6/Ac/In/1/CurrentLimit',
       9.5,
-      { serial: 'c0619ab6bd28' },
+      { serial: 'c0619ab00000' },
     );
   });
 
@@ -145,9 +145,9 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings({ dryRun: true }));
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     await vi.advanceTimersByTimeAsync(3000);
 
@@ -164,14 +164,14 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(writeVictronSetting).toHaveBeenCalledTimes(1);
-    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab6bd28' });
+    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab00000' });
   });
 
   it('gives the limit back, then blocks, while PV curtailment owns an active PV disable', async () => {
@@ -179,16 +179,16 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 1);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 1);
 
     await vi.advanceTimersByTimeAsync(3000);
 
-    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab6bd28' });
+    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab00000' });
 
     writeVictronSetting.mockClear();
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 25);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 25);
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(writeVictronSetting).not.toHaveBeenCalled();
@@ -202,9 +202,9 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     vi.setSystemTime(new Date('2026-04-28T10:00:31.000Z'));
     await vi.advanceTimersByTimeAsync(3000);
@@ -217,9 +217,9 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
     vi.clearAllMocks();
 
     // Advance past first tick so serial/paths are initialized, then move time
@@ -231,15 +231,15 @@ describe('shore-optimizer service', () => {
 
     expect(requestVictronSetting).toHaveBeenCalledWith(
       'multi/6/Ac/In/1/CurrentLimit',
-      { serial: 'c0619ab6bd28' },
+      { serial: 'c0619ab00000' },
     );
     expect(requestVictronSetting).toHaveBeenCalledWith(
       'battery/512/Dc/0/Power',
-      { serial: 'c0619ab6bd28' },
+      { serial: 'c0619ab00000' },
     );
     expect(requestVictronSetting).toHaveBeenCalledWith(
       'multi/6/Pv/0/MppOperationMode',
-      { serial: 'c0619ab6bd28' },
+      { serial: 'c0619ab00000' },
     );
   });
 
@@ -247,15 +247,15 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     // Advance past first tick, then emit fresh readings for the next tick
     await vi.advanceTimersByTimeAsync(3000);
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
     vi.clearAllMocks();
 
     // Tick at T=6s — readings are only 6s old (<15s refresh window), so no requests
@@ -269,9 +269,9 @@ describe('shore-optimizer service', () => {
     await flushPromises();
 
     // Emit a string payload — the subscribeNumber handler should ignore it
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 'not-a-number');
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-    emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 'not-a-number');
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     await vi.advanceTimersByTimeAsync(3000);
 
@@ -284,12 +284,12 @@ describe('shore-optimizer service', () => {
     startShoreOptimizer(makeSettings());
     await flushPromises();
 
-    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-    emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
+    emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+    emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
     // MPP operation mode receives a raw number (not {value} wrapper)
     // payloadValue returns undefined for non-objects → normalizeMppOperationMode returns 'unknown'
-    const sub = subscriptions.get('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode');
-    sub.handler('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+    const sub = subscriptions.get('N/c0619ab00000/multi/6/Pv/0/MppOperationMode');
+    sub.handler('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
 
     await vi.advanceTimersByTimeAsync(3000);
 
@@ -304,9 +304,9 @@ describe('shore-optimizer service', () => {
 
     // Emit readings and tick 55 times (>50 limit)
     for (let i = 0; i < 55; i++) {
-      emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 10);
-      emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
-      emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 2);
+      emit('N/c0619ab00000/multi/6/Ac/In/1/CurrentLimit', 10);
+      emit('N/c0619ab00000/battery/512/Dc/0/Power', 500);
+      emit('N/c0619ab00000/multi/6/Pv/0/MppOperationMode', 2);
       await vi.advanceTimersByTimeAsync(3000);
     }
 
