@@ -426,6 +426,7 @@ export function normalizeSettings(settings: Settings, options: NormalizeSettings
   normalized.evPlugSensor = String(normalized.evPlugSensor ?? '').trim();
   normalized.evDepartureTime = normalizeDepartureTime(normalized.evDepartureTime);
   normalized.evDepartureDay = normalized.evDepartureDay === 'today' ? 'today' : 'tomorrow';
+  if (!Number.isFinite(normalized.evDepartureSetAtMs)) delete normalized.evDepartureSetAtMs;
 
   normalizeEvNativeSettings(normalized);
 

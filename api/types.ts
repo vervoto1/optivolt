@@ -69,10 +69,16 @@ export interface Settings {
   evBatteryCapacity_kWh: number;
   evSocSensor: string;
   evPlugSensor: string;
-  /** "Ready by" deadline as a wall-clock time-of-day ("HH:MM"); "" = no deadline. */
+  /** "Ready by" as a standing daily wall-clock time ("HH:MM"); "" = no deadline. See api/services/ev-departure.ts. */
   evDepartureTime: string;
-  /** Which day the "ready by" time falls on, resolved relative to now. */
+  /** The day the first "ready by" fell on, seen from the moment it was saved (`evDepartureSetAtMs`). */
   evDepartureDay?: 'today' | 'tomorrow';
+  /**
+   * When `evDepartureTime` or `evDepartureDay` last changed (epoch ms). Server-owned:
+   * `updateSettings` stamps it and ignores any value sent by a client. Absent until
+   * the first change after upgrading from a version without it.
+   */
+  evDepartureSetAtMs?: number;
   evTargetSoc_percent: number;
   /**
    * Optional HA entity holding the target SoC — typically the car's own charge

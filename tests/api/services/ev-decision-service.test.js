@@ -424,3 +424,30 @@ describe('computeEvDecision — multi-day forecast rows', () => {
     expect(d.planSlotTimestampMs).toBe(NOW);
   });
 });
+
+describe('computeEvDecision — keep_on around the daily deadline', () => {
+  beforeEach(() => { vi.clearAllMocks(); delete process.env.SUPERVISOR_TOKEN; });
+
+  // Charged in slot 0 only; the plan was made for the deadline after slot 3.
+  const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
+  const readyAt = Math.ceil((NOW + 3 * STEP_MS) / STEP_MS) * STEP_MS;
+  const settings = makeSettings({ evKeepOn: true, evDepartureTime: hhmm(readyAt), evDepartureDay: 'today' });
+  const plan = { ...makePlan({ evCharge: 5000 }), evDeadlineMs: readyAt };
+
+  it('holds the charger on until the deadline the plan was made for', async () => {
+    mockHa({ soc: '70', plug: 'on' });
+    expect(await computeEvDecision(settings, plan, readyAt - 1)).toMatchObject({ mode: 'keep_on', ev_charge_A: 6 });
+  });
+
+  it('lets go at that deadline, although "ready by" already means tomorrow', async () => {
+    mockHa({ soc: '70', plug: 'on' });
+    const d = await computeEvDecision(settings, plan, readyAt);
+    expect(d).toMatchObject({ mode: 'idle', is_charging: false });
+    expect(new Date(d.readyBy).getTime()).toBeGreaterThan(readyAt + 22 * 3_600_000);
+  });
+
+  it('has no end when the plan was made without a deadline', async () => {
+    mockHa({ soc: '70', plug: 'on' });
+    expect((await computeEvDecision(settings, { ...plan, evDeadlineMs: null }, readyAt)).mode).toBe('keep_on');
+  });
+});

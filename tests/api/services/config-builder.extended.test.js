@@ -402,7 +402,8 @@ describe('buildExtendedSolverConfig — extended config', () => {
     });
 
     it('treats an elapsed deadline as none', () => {
-      expect(firmEv(evOn({ evDepartureTime: '08:00', evDepartureDay: 'today' })).evDeferToForecast).toBe(true);
+      // Only a legacy absolute datetime can have elapsed: a time of day moves on to its next occurrence.
+      expect(firmEv(evOn({ evDepartureTime: '2026-10-13T08:00' }))).toMatchObject({ evDeferToForecast: true, evDepartureSlot: 48 });
     });
 
     it('moves the departure to the extended end; the firm EV config is left alone', () => {
@@ -415,14 +416,14 @@ describe('buildExtendedSolverConfig — extended config', () => {
 
     it('honours a deadline past the published prices at its slot in the forecast part', () => {
       // NOW is 12:00 CEST on 13 Oct; the published prices end at 00:00 on 14 Oct (48 slots).
-      const settings = evOn({ evDepartureTime: '18:00', evDepartureDay: 'tomorrow' });
+      const settings = evOn({ evDepartureTime: '18:00', evDepartureDay: 'tomorrow', evDepartureSetAtMs: NOW });
       const firm = buildSolverConfigFromSettings(settings, makeData(), NOW, { pluggedIn: true, soc_percent: 50 });
       // The firm-only LP has no slot for it (no target there, as before).
       expect(firm.ev).toMatchObject({ evDeferToForecast: true, evDepartureSlot: 49, evMinSocFloor_percent: 20 });
       const { out } = extend({ settings, firmCfg: firm });
       expect(out.cfg.ev.evDepartureSlot).toBe(30 * 4); // 18:00 tomorrow is 30 h after NOW
       // Even with "never wait": the deadline is honoured, without a floor.
-      const never = buildSolverConfigFromSettings(evOn({ evDepartureTime: '18:00', evDepartureDay: 'tomorrow', evDeferMinSoc_percent: 100 }), makeData(), NOW, { pluggedIn: true, soc_percent: 50 });
+      const never = buildSolverConfigFromSettings({ ...settings, evDeferMinSoc_percent: 100 }, makeData(), NOW, { pluggedIn: true, soc_percent: 50 });
       expect(never.ev.evDeferToForecast).toBe(true);
       expect(never.ev.evMinSocFloor_percent).toBeUndefined();
     });

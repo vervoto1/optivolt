@@ -10,7 +10,7 @@ import type { ComputePlanResult } from '../services/planner-service.ts';
 const router = express.Router();
 
 function planResponseBody(plan: ComputePlanResult) {
-  const { cfg, timing, result, rows, summary, rebalanceWindow, rebalanceNudge, computedAtMs } = plan;
+  const { cfg, timing, result, rows, summary, rebalanceWindow, rebalanceNudge, computedAtMs, evDeadlineMs } = plan;
   return {
     solverStatus: result.Status,
     objectiveValue: result.ObjectiveValue,
@@ -27,6 +27,9 @@ function planResponseBody(plan: ComputePlanResult) {
     // would show a preview that does not match the rows on screen.
     evPreview: result.Status === 'Optimal' ? getLastEvPreview() : null,
     computedAtMs,
+    // The EV "ready by" deadline this plan (and its preview) was made for, for
+    // the page's markers; the page never works it out itself.
+    evReadyBy: evDeadlineMs != null ? new Date(evDeadlineMs).toISOString() : null,
   };
 }
 

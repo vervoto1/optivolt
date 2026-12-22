@@ -3,7 +3,7 @@ import type { PlanRow } from '../../lib/types.ts';
 import { evChargeWattsPerAmp } from '../../lib/build-lp.ts';
 import { fetchHaEntityState } from './ha-client.ts';
 import { resolveEvMode } from './ev-mode.ts';
-import { resolveDepartureMs } from './ev-departure.ts';
+import { overdueEvDeadlineMs, resolveEvDeadlineMs, type EvDeadlinePlan } from './ev-departure.ts';
 import { resolveEvTargetSoc } from './ev-target-soc.ts';
 
 /**
@@ -43,8 +43,7 @@ export interface EvDecision {
 }
 
 /** Minimal shape of the cached plan used by the decision layer. */
-export interface LastPlanLike {
-  rows: PlanRow[];
+export interface LastPlanLike extends EvDeadlinePlan {
   timing: { startMs: number; stepMin: number };
 }
 
@@ -82,7 +81,8 @@ function interpretPlug(state: string | undefined): boolean | null {
 /**
  * Compute the effective current EV charging decision, overlaying live reactive
  * overrides on the day-ahead plan. Priority:
- *   low_soc > low_price > min_soc floor > planned/opportunistic > keep_on > idle
+ *   low_soc > low_price > min_soc floor > planned/opportunistic
+ *   > finishing the charge of a deadline that just passed > keep_on > idle
  *
  * Reads live EV SoC + plug status from HA (best-effort: HA failures fall back to
  * the plan). The current buy price is taken from the plan row covering now.
@@ -101,10 +101,8 @@ export async function computeEvDecision(
   // Baseline target; replaced below by the live entity value when one is
   // configured and readable (see the HA reads).
   let targetSoc = settings.evTargetSoc_percent;
-  // Resolve the wall-clock "ready by" time-of-day + today/tomorrow selector to an
-  // absolute instant relative to now (null when unset). Surfaced as ISO metadata
-  // and used by the keep-on window check below.
-  const departureMs = resolveDepartureMs(settings.evDepartureTime, settings.evDepartureDay, nowMs);
+  // The "ready by" deadline (null when unset), resolved like the planner does.
+  const departureMs = resolveEvDeadlineMs(settings, nowMs);
   const readyBy = departureMs != null ? new Date(departureMs).toISOString() : null;
   const isNative = resolveEvMode(settings) === 'native';
 
@@ -215,13 +213,25 @@ export async function computeEvDecision(
     return charge(planned, row.ev_charge, row.ev_charge_A, 'Following day-ahead plan');
   }
 
-  // 5. Keep-on: hold the charger energized once charging has begun within the
+  // 5. The deadline passed with the car still charging for it. The plan in hand
+  // is idle from that deadline on; charge on until the next plan, which first
+  // finishes this charge, takes over. The price limit still holds.
+  const overPriceLimit = settings.evApplyPriceLimit === true
+    && currentPrice != null && currentPrice > Number(settings.evMaxPrice_cents_per_kWh);
+  if (isNative && row && !overPriceLimit && liveSoc != null && liveSoc < targetSoc
+      && overdueEvDeadlineMs(lastPlan, settings, nowMs) != null) {
+    return charge('planned', maxW, maxA, 'Finishing the charge for the "ready by" time that just passed');
+  }
+
+  // 6. Keep-on: hold the charger energized once charging has begun within the
   // window, rather than pausing between cheap slots, until ready time / target.
+  // The window is the plan's, so it ends at the deadline the plan was made for;
+  // `departureMs` has already moved on to the next one by then.
   if (isNative && settings.evKeepOn && row && lastPlan) {
     const firstCharge = lastPlan.rows.find(r => r.ev_charge > 0);
-    const depMs = departureMs ?? NaN;
+    const windowEndMs = lastPlan.evDeadlineMs !== undefined ? lastPlan.evDeadlineMs : departureMs;
     const started = firstCharge != null && nowMs >= firstCharge.timestampMs;
-    const beforeReady = Number.isFinite(depMs) ? nowMs < depMs : true;
+    const beforeReady = windowEndMs == null || nowMs < windowEndMs;
     const notDone = targetMet !== true && (liveSoc == null || liveSoc < targetSoc);
     if (started && beforeReady && notDone) {
       return charge('keep_on', minW, minA, 'Keep-charger-on within charge window');

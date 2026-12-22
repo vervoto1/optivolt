@@ -43,7 +43,7 @@ export function makeEvDeparturePlugin(rows, departureTime) {
 
 export function makeEvTargetPlugin(rows, departureTime, targetSoc_percent) {
   // Prefer the target the server pinned on the plan rows; otherwise fall
-  // back to the browser's departure/target settings.
+  // back to the plan's deadline and the browser's target setting.
   const pinned = findEvTargetRow(rows);
   if (pinned) {
     targetSoc_percent = pinned.targetSoc_percent;
