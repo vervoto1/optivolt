@@ -1,5 +1,8 @@
 // @ts-nocheck
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../../../api/services/ha-client.ts', () => ({
   fetchHaEntityState: vi.fn(),
@@ -44,6 +47,20 @@ function mockStates(map) {
 }
 
 const calledValues = () => callHaService.mock.calls.map(c => c[0].data?.value);
+
+// The record of a pending release goes to a directory of its own.
+let dataDir;
+const previousDataDir = process.env.DATA_DIR;
+beforeAll(async () => {
+  dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'charge-controller-'));
+  process.env.DATA_DIR = dataDir;
+});
+afterAll(async () => {
+  resetBatteryChargeState();
+  if (previousDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = previousDataDir;
+  await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -885,7 +902,10 @@ describe('battery-charge-controller — raising needs every pack', () => {
       ha.available = true;
       ha.registerA = 0; // it did arrive
       startBatteryChargeController(settings({}, { enabled: false }));
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ha.registerA).toBe(0); // not with a cell at 3.66 V
+      ha.v0 = '3.30';
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(ha.registerA).toBe(400);
     } finally {
       stopBatteryChargeController();

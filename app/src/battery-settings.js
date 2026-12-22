@@ -17,17 +17,27 @@ function fmtV(v) {
   return Number.isFinite(v) ? `${Number(v).toFixed(3)}V` : "—";
 }
 
+/** A limiter that is off or in dry run can still have to give the current back. */
+function releaseText(release) {
+  if (!release) return "";
+  const { registerA, topLevel } = release;
+  // The top level, or no limit (negative), can be old news: a lower level may be on its way.
+  const isLow = registerA != null && registerA >= 0 && registerA !== topLevel;
+  const limit = isLow ? `still limited to ${registerA}A` : "may still be limited";
+  return ` · current ${limit}: ${release.reason}`;
+}
+
 function renderCharge(el, charge) {
   if (!el) return;
   if (!charge || charge.enabled === false) {
-    el.textContent = "Status: disabled";
+    el.textContent = `Status: disabled${releaseText(charge?.release)}`;
     return;
   }
   const mode = charge.dryRun ? "dry-run" : "live";
   const level = charge.commandedLevel != null ? `${charge.commandedLevel}A` : "—";
   const maxV = fmtV(charge.maxCellVoltage);
   const reason = charge.reason || charge.status || "—";
-  el.textContent = `Status: ${charge.status} (${mode}) · level ${level} · maxV ${maxV} · ${reason}`;
+  el.textContent = `Status: ${charge.status} (${mode}) · level ${level} · maxV ${maxV} · ${reason}${releaseText(charge.release)}`;
 }
 
 function renderBalance(el, balance) {

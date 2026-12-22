@@ -107,6 +107,35 @@ describe('battery settings — live status rendering', () => {
     expect(document.getElementById('bbc-status').textContent).toContain('disabled');
   });
 
+  it.each([
+    ['off', { enabled: false }, 'Status: disabled · current still limited to 0A: Pack A at 3.660 V, has to drop below 3.4 V'],
+    ['in dry run', { enabled: true, dryRun: true, status: 'ok', commandedLevel: 0, maxCellVoltage: 3.66, reason: 'emergency' },
+      'Status: ok (dry-run) · level 0A · maxV 3.660V · emergency · current still limited to 0A: Pack A at 3.660 V, has to drop below 3.4 V'],
+  ])('says that the current is still limited, and why, while the limiter is %s', async (_name, charge, expected) => {
+    fetchBatteryStatus.mockResolvedValue({
+      charge: { ...charge, release: { registerA: 0, topLevel: 400, since: '2026-12-22T12:00:00.000Z', reason: 'Pack A at 3.660 V, has to drop below 3.4 V' } },
+      balance: { enabled: false },
+    });
+    initBatterySettings();
+    await flush();
+    expect(document.getElementById('bcc-status').textContent).toBe(expected);
+  });
+
+  it.each([
+    ['cannot be read', null, 'the charge-current register is unavailable'],
+    ['still shows the top level', 400, 'the last command may still be on its way to the register'],
+    ['still shows no limit', -1, 'the last command may still be on its way to the register'],
+  ])('does not claim a level while the register %s', async (_name, registerA, reason) => {
+    fetchBatteryStatus.mockResolvedValue({
+      charge: { enabled: false, release: { registerA, topLevel: 400, since: '2026-12-22T12:00:00.000Z', reason } },
+      balance: { enabled: false },
+    });
+    initBatterySettings();
+    await flush();
+    expect(document.getElementById('bcc-status').textContent)
+      .toBe(`Status: disabled · current may still be limited: ${reason}`);
+  });
+
   it('shows "no BMS data yet" when balance is enabled but has no batteries', async () => {
     fetchBatteryStatus.mockResolvedValue({
       // commandedLevel null, no reason → exercises the "—" fallbacks in renderCharge.
