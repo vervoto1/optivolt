@@ -1,4 +1,5 @@
 import type { Settings } from '../types.ts';
+import type { PlanRow } from '../../lib/types.ts';
 
 export type EvDepartureDay = 'today' | 'tomorrow';
 
@@ -63,4 +64,43 @@ export function resolveDepartureMs(
 /** The "ready by" deadline the settings mean at `nowMs` (null: none). The one resolver every caller uses. */
 export function resolveEvDeadlineMs(settings: EvDepartureSettings, nowMs: number): number | null {
   return resolveDepartureMs(settings.evDepartureTime, settings.evDepartureDay, nowMs, settings.evDepartureSetAtMs);
+}
+
+/** How long after its deadline an unfinished charge is still finished at once, whatever the price. */
+export const EV_FINISH_GRACE_MS = 60 * 60_000;
+
+/** What a computed plan says about its EV deadline. */
+export interface EvDeadlinePlan {
+  rows: PlanRow[];
+  /** The deadline the plan was made for (null: none set). */
+  evDeadlineMs?: number | null;
+  /** Set while the plan finishes the charge for this deadline, which has already passed. */
+  evOverdueDeadlineMs?: number;
+}
+
+/**
+ * The deadline that has just passed while the car was still charging for it,
+ * or null. `plan` is the plan in hand: it was charging in the last slot before
+ * the deadline (the row its target is pinned on), or was already finishing
+ * that charge. Without this the deadline's move to the next day would stop a
+ * charge that is minutes short and restart it at that day's cheapest hours,
+ * after the car has left. Whether the car is below its target is for the
+ * caller to check.
+ *
+ * Null again after EV_FINISH_GRACE_MS (a car that never reports its target
+ * must not charge on all day), and as soon as the setting no longer means that
+ * deadline.
+ */
+export function overdueEvDeadlineMs(
+  plan: EvDeadlinePlan | undefined,
+  settings: EvDepartureSettings,
+  nowMs: number,
+): number | null {
+  const passedMs = plan?.evOverdueDeadlineMs ?? plan?.evDeadlineMs;
+  if (plan === undefined || passedMs == null) return null;
+  if (nowMs < passedMs || nowMs >= passedMs + EV_FINISH_GRACE_MS) return null;
+  if (resolveEvDeadlineMs(settings, passedMs - 1) !== passedMs) return null;
+  const targetRow = plan.rows.find(r => r.ev_target_met != null);
+  // A forecast-priced row is never acted on, so nothing was charging there.
+  return targetRow && !targetRow.priceForecast && targetRow.ev_charge > 0 ? passedMs : null;
 }

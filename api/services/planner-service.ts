@@ -162,6 +162,8 @@ export interface ComputePlanResult {
   computedAtMs: number;
   /** The EV "ready by" deadline the plan was made for (null: none set). The web page draws this one. */
   evDeadlineMs: number | null;
+  /** Set while the plan first finishes the charge for this deadline, which has already passed. */
+  evOverdueDeadlineMs?: number;
 }
 
 /**
@@ -773,8 +775,8 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
   // SoC (soc=mqtt), the prediction adjustments and the adaptive-learning
   // calibration. Rebuilding it here used to drop the last two on every
   // soc=mqtt plan.
-  const solverInputs = await getSolverInputs({ readLiveSoc: readMqttSocForPlan });
-  const { timing, evState, evDeadlineMs } = solverInputs;
+  const solverInputs = await getSolverInputs({ readLiveSoc: readMqttSocForPlan, lastPlan });
+  const { timing, evState, evDeadlineMs, evOverdueDeadlineMs } = solverInputs;
   let { cfg, data, settings } = solverInputs;
 
   // A just-completed hold cycle solves like any rebalance-free plan
@@ -895,7 +897,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
 
   const rebalanceNudge = getRebalanceNudge(data);
 
-  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs };
+  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs, evOverdueDeadlineMs };
 
   // Only an Optimal solve may become the plan the hardware loops act on.
   // parseSolution has already rejected results with no usable solution; what

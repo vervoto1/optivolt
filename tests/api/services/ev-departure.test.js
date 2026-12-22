@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { resolveDepartureMs, resolveEvDeadlineMs } from '../../../api/services/ev-departure.ts';
+import {
+  EV_FINISH_GRACE_MS, overdueEvDeadlineMs, resolveDepartureMs, resolveEvDeadlineMs,
+} from '../../../api/services/ev-departure.ts';
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -127,5 +129,47 @@ describe('resolveEvDeadlineMs', () => {
     expect(resolveEvDeadlineMs(settings, dec(TUE, 7, 5))).toBe(dec(WED, 9, 0));
     expect(resolveEvDeadlineMs({ ...settings, evDepartureSetAtMs: undefined }, dec(TUE, 7, 5))).toBe(dec(TUE, 9, 0));
     expect(resolveEvDeadlineMs({ ...settings, evDepartureTime: '' }, dec(TUE, 7, 5))).toBeNull();
+  });
+});
+
+describe('overdueEvDeadlineMs — a charge still running when its deadline passes', () => {
+  const NINE = dec(TUE, 9, 0);
+  const settings = { evDepartureTime: '09:00', evDepartureDay: 'today' };
+  // The last plan before 09:00: the target is due at the end of the 08:45 row.
+  const plan = (target = {}, extra = {}) => ({
+    rows: [
+      { timestampMs: dec(TUE, 8, 30), ev_charge: 11000 },
+      { timestampMs: dec(TUE, 8, 45), ev_charge: 11000, ev_target_met: true, ...target },
+      { timestampMs: NINE, ev_charge: 0 },
+    ],
+    evDeadlineMs: NINE,
+    ...extra,
+  });
+
+  it('names the deadline from the moment it passes until the grace period is over', () => {
+    expect(overdueEvDeadlineMs(plan(), settings, NINE - 1)).toBeNull();
+    expect(overdueEvDeadlineMs(plan(), settings, NINE)).toBe(NINE);
+    expect(overdueEvDeadlineMs(plan(), settings, NINE + EV_FINISH_GRACE_MS - 1)).toBe(NINE);
+    expect(overdueEvDeadlineMs(plan(), settings, NINE + EV_FINISH_GRACE_MS)).toBeNull();
+  });
+
+  it('keeps it on a plan that is already finishing the charge', () => {
+    const finishing = plan({}, { evDeadlineMs: dec(WED, 9, 0), evOverdueDeadlineMs: NINE });
+    expect(overdueEvDeadlineMs(finishing, settings, dec(TUE, 9, 20))).toBe(NINE);
+  });
+
+  it('is null when nothing was charging up to the deadline', () => {
+    expect(overdueEvDeadlineMs(undefined, settings, NINE)).toBeNull();
+    expect(overdueEvDeadlineMs(plan({ ev_charge: 0 }), settings, NINE)).toBeNull();
+    expect(overdueEvDeadlineMs(plan({ priceForecast: true }), settings, NINE)).toBeNull(); // never acted on
+    expect(overdueEvDeadlineMs({ ...plan(), rows: [] }, settings, NINE)).toBeNull(); // no EV in the plan
+    expect(overdueEvDeadlineMs(plan({}, { evDeadlineMs: null }), settings, NINE)).toBeNull(); // no deadline set
+  });
+
+  it('is null once the setting no longer means that deadline', () => {
+    expect(overdueEvDeadlineMs(plan(), { ...settings, evDepartureTime: '12:00' }, NINE)).toBeNull();
+    expect(overdueEvDeadlineMs(plan(), { ...settings, evDepartureTime: '' }, NINE)).toBeNull();
+    // Moved to "tomorrow" at 08:55: this morning's deadline was called off.
+    expect(overdueEvDeadlineMs(plan(), { ...settings, evDepartureDay: 'tomorrow', evDepartureSetAtMs: dec(TUE, 8, 55) }, NINE)).toBeNull();
   });
 });

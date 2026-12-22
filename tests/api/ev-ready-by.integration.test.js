@@ -225,6 +225,110 @@ describe('EV "ready by" deadline, end to end', () => {
     });
   });
 
+  describe('a charge still running when the deadline passes', () => {
+    beforeEach(() => writeSettings({ evDepartureTime: '09:00', evDepartureDay: 'tomorrow' }));
+
+    it('keeps charging without a gap until the target is reached, then plans for the next deadline', async () => {
+      car.soc = 70; // plugged in late: 08:00 is too late for 80 % by 09:00 at the pace below
+      const last = await calculate(at(TUE, 8, 47));
+      expect(charging(last)).toEqual(['14 08:45']);
+
+      // 09:00:30, before the next plan: the plan in hand is idle here, the charger stays on.
+      car.soc = 74;
+      expect(await status(at(TUE, 9) + 30_000)).toMatchObject({
+        mode: 'planned', is_charging: true, ev_charge_A: 16, readyBy: iso(at(WED, 9)),
+      });
+
+      // The next plans charge from their first slot on, although the afternoon is cheaper.
+      const next = await calculate(at(TUE, 9, 2));
+      expect(charging(next)).toEqual(['14 09:00', '14 09:15']); // 6 % of 75 kWh
+      expect(next.evReadyBy).toBe(iso(at(WED, 9)));
+      expect(await status(at(TUE, 9, 3))).toMatchObject({ mode: 'planned', is_charging: true });
+      car.soc = 79;
+      expect(charging(await calculate(at(TUE, 9, 31)))).toEqual(['14 09:30']);
+
+      // Target reached: off at once, and the next plan is an ordinary one for Wednesday.
+      car.soc = 80;
+      expect(await status(at(TUE, 9, 40))).toMatchObject({ mode: 'idle', is_charging: false });
+      const done = await calculate(at(TUE, 9, 46));
+      expect(charging(done)).toEqual([]);
+      expect(plannedDeadline(done)).toBe(at(WED, 9));
+
+      // A later drop below the target is not an unfinished charge.
+      car.soc = 78;
+      expect(charging(await calculate(at(TUE, 9, 50)))[0]).toMatch(/^14 1[2-5]:/);
+    });
+
+    it('stops insisting after an hour, so a car that never reports its target does not charge on all day', async () => {
+      car.soc = 50;
+      await calculate(at(TUE, 8, 47));
+      expect(charging(await calculate(at(TUE, 9, 2)))[0]).toBe('14 09:00');
+      car.soc = 63;
+      expect(charging(await calculate(at(TUE, 9, 57)))[0]).toBe('14 09:45');
+      expect(await status(at(TUE, 9, 59))).toMatchObject({ is_charging: true });
+
+      const later = await calculate(at(TUE, 10, 1));
+      expect(charging(later)[0]).toMatch(/^14 1[2-5]:/);
+      expect(plannedDeadline(later)).toBe(at(WED, 9));
+      expect(await status(at(TUE, 10, 2))).toMatchObject({ mode: 'idle' });
+    });
+
+    it('does not start for a car plugged in after the deadline', async () => {
+      car.plugged = false;
+      await calculate(at(TUE, 8, 47));
+      car.plugged = true;
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ mode: 'idle' });
+      expect(charging(await calculate(at(TUE, 9, 2)))[0]).toMatch(/^14 1[2-5]:/);
+    });
+
+    it('does not start when the charge was not running at the deadline', async () => {
+      car.soc = 80;
+      await calculate(at(TUE, 8, 47));
+      car.soc = 75;
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ mode: 'idle' });
+      expect(charging(await calculate(at(TUE, 9, 2)))[0]).toMatch(/^14 1[2-5]:/);
+    });
+
+    it('ends when the setting is changed or the car leaves', async () => {
+      car.soc = 60;
+      await calculate(at(TUE, 8, 47));
+      expect(charging(await calculate(at(TUE, 9, 2)))[0]).toBe('14 09:00');
+      vi.setSystemTime(at(TUE, 9, 5));
+      await save({ evDepartureTime: '18:00', evDepartureDay: 'today' });
+      const moved = await calculate(at(TUE, 9, 6));
+      expect(moved.evReadyBy).toBe(iso(at(TUE, 18)));
+      expect(charging(moved)[0]).toMatch(/^14 1[2-5]:/);
+
+      vi.setSystemTime(at(WED, 8));
+      await save({ evDepartureTime: '09:00' });
+      await calculate(at(WED, 8, 47));
+      car.plugged = false;
+      const away = await calculate(at(WED, 9, 2));
+      expect(away.evPreview.rows.some(r => r.ev_charge > 0)).toBe(false); // not "would charge at once"
+      car.plugged = true;
+      car.soc = 30;
+      // Back at 09:20: an ordinary plan for Thursday, whose prices are not out yet.
+      expect(charging(await calculate(at(WED, 9, 20)))).toEqual([]);
+    });
+
+    it('respects the price limit and a manual stop', async () => {
+      await save({ evApplyPriceLimit: true, evMaxPrice_cents_per_kWh: 25 });
+      // 30 c in the morning is over the limit: nothing was charging, nothing is finished.
+      car.soc = 60;
+      expect(charging(await calculate(at(TUE, 8, 47)))).toEqual([]);
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ mode: 'idle' });
+
+      await save({ evApplyPriceLimit: false });
+      await calculate(at(TUE, 8, 48));
+      await save({ evApplyPriceLimit: true });
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ mode: 'idle' }); // the limit holds mid-plan too
+      await save({ evApplyPriceLimit: false });
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ is_charging: true });
+      await post(routes.ev, '/override', { mode: 'stop' });
+      expect(await status(at(TUE, 9, 1))).toMatchObject({ mode: 'manual_stop', is_charging: false });
+    });
+  });
+
   describe('a deadline past the published prices', () => {
     it('without forecast days, waits for the prices instead of charging at the ones known', async () => {
       await writeSettings({ evDepartureTime: '09:00', evDepartureDay: 'today' });
