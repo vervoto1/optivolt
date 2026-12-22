@@ -25,6 +25,8 @@ import { HttpError } from '../http-errors.ts';
 import { extendedWindowEndMs, getNextQuarterStart, getForecastTimeRange, getSeriesEndMs } from '../../lib/time-series-utils.ts';
 import { isAutoForecastUrl } from '../../lib/price-forecast.ts';
 import { savePlanSnapshot } from './plan-history-store.ts';
+import { reportPlanDelivered, reportPlanFailed } from './plan-status.ts';
+import type { PlanStage } from './plan-error-text.ts';
 import { updatePvCurtailmentPlan } from './pv-curtailment.ts';
 import type { PlanRowWithDess, PlanSnapshot, Data, Settings } from '../types.ts';
 import type { ShoreOptimizerSlotMode } from '../../lib/shore-optimizer.ts';
@@ -1061,6 +1063,7 @@ export async function planAndMaybeWrite({
   writeToVictron = false,
   forceWrite = false,
 } = {}): Promise<ComputePlanResult> {
+  let stage: PlanStage = 'plan';
   const run = async (): Promise<ComputePlanResult> => {
     const result = await computePlan({ updateData });
     if (writeToVictron) {
@@ -1073,15 +1076,30 @@ export async function planAndMaybeWrite({
           details: { solverStatus: result.result.Status ?? 'unknown' },
         });
       }
+      stage = 'write';
       await writePlanToVictron(result.rows, { force: forceWrite });
     }
     return result;
+  };
+  // Keep the status record (plan-status.ts) up to date. A plan counts once the
+  // inverter has it, or when the price refresh window held the write back on
+  // purpose. A run that was not asked to write says nothing about the schedule.
+  const reportedRun = async (): Promise<ComputePlanResult> => {
+    if (!writeToVictron) return run();
+    try {
+      const result = await run();
+      reportPlanDelivered();
+      return result;
+    } catch (err) {
+      reportPlanFailed(stage, err);
+      throw err;
+    }
   };
   // Chain after whatever is in flight (run regardless of its outcome), and keep
   // the chain alive past rejections so one failed solve doesn't wedge the queue.
   const seq = ++pendingPlanRunSeq;
   pendingPlanRunsSinceMs.set(seq, Date.now());
-  const next = planWriteChain.then(run, run);
+  const next = planWriteChain.then(reportedRun, reportedRun);
   planWriteChain = next.catch(() => {}).finally(() => { pendingPlanRunsSinceMs.delete(seq); });
   return next;
 }
