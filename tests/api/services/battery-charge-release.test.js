@@ -677,7 +677,7 @@ describe('what the limiter left in the register', () => {
 
   it('a tick that was still reading at the switch-off can lower the current once more', async () => {
     await restart();
-    await seconds(10);
+    await seconds(60); // from here on nothing of an earlier process can show up
     const read = ha.fetchHaEntityState;
     let answer;
     ha.fetchHaEntityState = (args) => (args.entityId === 'sensor.b'
@@ -691,7 +691,7 @@ describe('what the limiter left in the register', () => {
     await seconds(1);
     expect(ha.values()).toEqual([0]);
     await onDisk(true);
-    expect(await readRecord()).toMatchObject({ leftA: [0] });
+    expect((await readRecord()).leftA).toContain(0);
     ha.a = 3.3;
     await seconds(10);
     expect(ha.values()).toEqual([0, 400]);
@@ -701,7 +701,7 @@ describe('what the limiter left in the register', () => {
     /** At 400 A, with a tick that waits for pack B. Returns the late answer. */
     async function hangingTick() {
       await restart();
-      await seconds(10);
+      await seconds(60); // from here on nothing of an earlier process can show up
       const read = ha.fetchHaEntityState;
       let answer;
       ha.fetchHaEntityState = (args) => (args.entityId === 'sensor.b'
@@ -845,8 +845,11 @@ describe('a restart during the wait', () => {
   it.each([['off', OFF], ['in dry run', DRY]])('goes on with the release when the limiter is %s', async (_name, config) => {
     await holdZero();
     await save(OFF);
+    // What the register read before counts until the 0 A was seen; then only the 0 A is left.
+    const nowMs = Date.now();
+    await vi.waitUntil(async () => (await readRecord()).leftA.length === 1, DISK);
     expect(await readRecord()).toEqual({
-      register: 'number.limit', leftA: [0], sinceMs: Date.now(), savedAtMs: Date.now(),
+      register: 'number.limit', leftA: [0], sinceMs: nowMs, savedAtMs: nowMs,
     });
     await seconds(600);
     await restart(config);
@@ -866,7 +869,7 @@ describe('a restart during the wait', () => {
     await holdZero();
     limiter.stopBatteryChargeController();
     await limiter.startBatteryChargeController(limiterSettings(OFF));
-    expect(await readRecord()).toMatchObject({ register: 'number.limit', leftA: [0] });
+    expect(await readRecord()).toMatchObject({ register: 'number.limit', leftA: [400, 0] });
   });
 
   it('drops the record when the limiter is live', async () => {
@@ -1001,7 +1004,7 @@ describe('a limiter that is off', () => {
     limiter.stopBatteryChargeController();
     await seconds(HOUR_S);
     expect(ha.writes).toEqual([]);
-    expect(await readRecord()).toMatchObject({ leftA: [0] });
+    expect((await readRecord()).leftA).toContain(0);
   });
 
   it('an answer that comes too late does not end the next release', async () => {

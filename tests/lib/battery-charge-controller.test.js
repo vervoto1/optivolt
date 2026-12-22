@@ -5,6 +5,7 @@ import {
   nearestLevelIndex,
   nearestLevel,
   repeatAfterMs,
+  stillOwn,
 } from '../../lib/battery-charge-controller.ts';
 
 const policy = {
@@ -121,17 +122,38 @@ describe('repeatAfterMs', () => {
   });
 });
 
+describe('stillOwn', () => {
+  // 400 A shown; 180, 50, 0 and 50 A sent since.
+  const own = [400, 180, 50, 0, 50];
+
+  it.each([
+    ['nothing sent has shown yet', 400, false, own],
+    ['one of them shows: the ones before it are gone', 180, false, [180, 50, 0, 50]],
+    ['some were never shown', 0, false, [0, 50]],
+    ['the first of two equal ones is assumed', 50, false, [50, 0, 50]],
+    ['a fraction off is the same current', 180.4, false, [180, 50, 0, 50]],
+    ['somebody else\'s value rules out nothing', 100, false, own],
+    ['nothing can come any more', 180, true, [180]],
+    ['nothing can come any more, somebody else\'s value', 100, true, own],
+  ])('%s', (_name, registerA, isSettled, expected) => {
+    expect(stillOwn(own, registerA, isSettled)).toEqual(expected);
+  });
+});
+
 describe('checkRaise', () => {
-  const raise = (over = {}) => ({ fromLevel: 180, registerA: 180, changedAt: 't0', sent: 1, lost: false, ...over });
+  const raise = (over = {}) => ({ fromLevel: 180, registerA: 180, changedAt: 't0', sent: 1, stood: false, lost: false, ...over });
 
   it.each([
     ['the register followed', raise(), 400, 't1', null],
     ['somebody set another value', raise(), 100, 't1', null],
     ['somebody set another value after it was lost', raise({ lost: true }), 100, 't1', null],
     ['it changed and came back unseen', raise(), 180, 't1', null],
-    ['it never moved', raise(), 180, 't0', raise({ lost: true })],
-    ['it is back from an outage after it was lost', raise({ lost: true }), 180, 't1', raise({ lost: true })],
-    ['Home Assistant does not say when it changed', raise({ changedAt: undefined }), 180, undefined, raise({ changedAt: undefined, lost: true })],
+    ['it changed and came back unseen, after it stood still at first', raise({ stood: true }), 180, 't1', null],
+    ['it has not moved so far', raise(), 180, 't0', raise({ stood: true })],
+    ['an outage after it stood still: taken for lost', raise({ stood: true }), null, undefined, raise({ stood: true, lost: true })],
+    ['an outage before anybody looked', raise(), null, undefined, raise()],
+    ['it is back from an outage after it was lost', raise({ lost: true }), 180, 't1', raise({ stood: true, lost: true })],
+    ['Home Assistant does not say when it changed', raise({ changedAt: undefined }), 180, undefined, raise({ changedAt: undefined, stood: true })],
   ])('%s', (_name, open, registerA, changedAt, expected) => {
     expect(checkRaise(open, registerA, changedAt)).toEqual(expected);
   });

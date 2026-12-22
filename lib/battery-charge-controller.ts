@@ -134,6 +134,23 @@ export function repeatAfterMs(sent: number): number {
   return Math.min(5000 * 2 ** (sent - 1), 3_600_000);
 }
 
+/** Two readings of the same current; registers hold whole amps. */
+export function isSameA(a: number, b: number): boolean {
+  return Math.abs(a - b) < 1;
+}
+
+/**
+ * What the register can still show because of us. `ownA` is what it showed last, then every level
+ * sent since. Home Assistant shows them in that order, up to a minute late and not all of them, so
+ * a reading rules out only what came before it. Once the last command has settled, the reading is
+ * all that is left. A reading that is not in the list is somebody else's and rules out nothing.
+ */
+export function stillOwn(ownA: number[], registerA: number, isSettled: boolean): number[] {
+  const at = ownA.findIndex(a => isSameA(a, registerA));
+  if (at < 0) return ownA;
+  return isSettled ? [ownA[at]] : ownA.slice(at);
+}
+
 /** Our last command, while it is a raise that the register has not been seen to follow. */
 export interface OpenRaise {
   /** Rung the raise started from (A). */
@@ -144,7 +161,9 @@ export interface OpenRaise {
   changedAt: string | undefined;
   /** How many times this raise was sent. */
   sent: number;
-  /** It is certain that the raise did not arrive. */
+  /** A tick after the raise still read the old value. */
+  stood: boolean;
+  /** Taken for lost, whatever `last_changed` says after an outage. */
   lost: boolean;
 }
 
@@ -152,10 +171,17 @@ export interface OpenRaise {
  * Judge an open raise by a later reading of the register. Returns null once it is not ours to
  * repeat: the register followed, somebody set another value, or it changed and came back to
  * the old value unseen. In that last case the raise may have arrived and been lowered by
- * another owner, which must not be undone. A register that did not move at all lost the raise.
+ * another owner, which must not be undone. As long as the register stands still that can still
+ * happen, so only the reading at the moment the repeat is due decides. An outage (null) resets
+ * `last_changed`: a raise that had not been followed before it is taken for lost.
  */
-export function checkRaise(raise: OpenRaise, registerA: number, changedAt: string | undefined): OpenRaise | null {
+export function checkRaise(raise: OpenRaise, registerA: number | null, changedAt: string | undefined): OpenRaise | null {
+  if (registerA === null) {
+    raise.lost ||= raise.stood;
+    return raise;
+  }
   if (registerA !== raise.registerA) return null;
-  if (changedAt === raise.changedAt) raise.lost = true;
-  return raise.lost ? raise : null;
+  if (changedAt !== raise.changedAt && !raise.lost) return null;
+  raise.stood = true;
+  return raise;
 }

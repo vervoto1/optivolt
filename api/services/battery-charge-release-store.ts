@@ -14,7 +14,10 @@ import { resolveDataDir, withJsonLock, writeJson } from './json-store.ts';
 export interface ChargeReleaseRecord {
   /** Charge-current entity the limiter wrote. */
   register: string;
-  /** Readings (A) that are the limiter's doing. Any other value is somebody else's. */
+  /**
+   * Readings (A) that are the limiter's doing: what the register showed last, then what was sent
+   * since and may still come. Any other value is somebody else's.
+   */
   leftA: number[];
   sinceMs: number;
   /** Last time a running process still worked on this release. */

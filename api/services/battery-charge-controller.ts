@@ -9,8 +9,10 @@ import {
 import {
   checkRaise,
   decideBatteryChargeLevel,
+  isSameA,
   nearestLevel,
   repeatAfterMs,
+  stillOwn,
   type BatteryChargeDecision,
   type OpenRaise,
 } from '../../lib/battery-charge-controller.ts';
@@ -31,6 +33,8 @@ import {
  *    renamed sensor cannot hold the limit down for good).
  *  - a raise that did not arrive is sent again, under the same rules and with a growing
  *    wait. A register that did follow and is lowered later belongs to somebody else.
+ *  - the register reads up to a minute late (see COMMAND_SETTLE_MS), so an old value in it
+ *    proves nothing: what was sent can still come. ownReadings keeps track of that.
  *  - switched off or to dry run while it holds the current down, it gives the current back:
  *    see ChargeRelease. A limiter that was not live in this process, and finds no record of
  *    an earlier one, never writes.
@@ -97,8 +101,13 @@ const MAX_PLAUSIBLE_CELL_V = 4.5;
 
 /** A pending release looks at the register and the packs this often, or at the control interval if that is shorter. */
 const RELEASE_CHECK_MS = 30_000;
-/** Home Assistant shows a new register value seconds after the call; so long the last command may still be under way. */
-const COMMAND_SETTLE_MS = 30_000;
+/**
+ * The Victron integration holds a new value back for up to a minute when it passed one on in the
+ * 10 s before (its own refresh every three minutes counts too). `last_changed` is when it showed it.
+ */
+const SHOWN_LATE_MS = 60_000;
+/** After this long a command has been shown or is lost: well beyond that minute. */
+const COMMAND_SETTLE_MS = 10 * SHOWN_LATE_MS;
 /** The record of a pending release is saved again this often: it shows that a process is still working on it. */
 const RECORD_REFRESH_MS = 3_600_000;
 const NOT_CHECKED_YET = 'not checked yet';
@@ -115,6 +124,10 @@ interface ChargeRelease extends ChargeReleaseRecord {
   /** The last tick of the live loop, which may still be writing. */
   lastTick: Promise<void> | null;
   sent: number;
+  /** `last_changed` of the reading our last write went over; null when nothing can be concluded from it. */
+  wroteOverChange: string | undefined | null;
+  /** The register left that reading and came back to it: somebody else set it. */
+  isSetBack: boolean;
   nextSendAtMs: number;
   nextCheckAtMs: number;
   registerA: number | null;
@@ -148,11 +161,13 @@ let lastWriteAtMs: number | null = null;
 let unconfirmedWrite = false;
 // Our last command, while it is a raise the register was not seen to follow.
 let openRaise: OpenRaise | null = null;
-// What the register can read because of the live loop: the reading it last agreed with, and
-// every level sent since. Decides what a release may raise.
+// What the register can show because of us: its last reading, then every level the live loop
+// sent since (see stillOwn). Decides what a release may raise, and what it still has to wait for.
 let ownReadings: number[] = [];
-// When the live loop last sent anything, arrived or not.
+// When a level was last sent, arrived or not.
 let lastSentAtMs: number | null = null;
+// Right after a live start: an earlier process may have sent any level that does not show yet.
+let earlierLevelMayShow = false;
 // Last plausible cell voltage per voltage entity; decides whether a missing pack blocks a raise.
 const lastPlausibleV = new Map<string, number>();
 
@@ -304,6 +319,7 @@ export function resetBatteryChargeState(): void {
   resetLoopState();
   release = null;
   lastSentAtMs = null;
+  earlierLevelMayShow = false;
   activeSettings = null;
   wasEnabled = false;
   firstStart = true;
@@ -320,13 +336,38 @@ async function lookAfterRaise(raise: OpenRaise, settings: Settings, entityId: st
     raise.lost ||= error === null;
   } else if (level !== raise.registerA && openRaise === raise) {
     openRaise = null;
-    noteAgreement(level);
+    noteReading(level);
   }
 }
 
-/** The register reads what was commanded: whatever it held before is gone. */
-function noteAgreement(registerA: number): void {
-  if (lastCommandLevel !== null && isSameA(registerA, lastCommandLevel)) ownReadings = [registerA];
+/** Nothing that was sent can still be on its way to the register. */
+function isSettled(): boolean {
+  return lastSentAtMs === null || Date.now() - lastSentAtMs >= COMMAND_SETTLE_MS;
+}
+
+function noteSent(): void {
+  lastSentAtMs = Date.now();
+  earlierLevelMayShow = false;
+}
+
+function noteReading(registerA: number): void {
+  // Live after a dry run: the loop goes on from the register if that is where it stands itself.
+  if (ownReadings.length === 0 && lastCommandLevel !== null && isSameA(registerA, lastCommandLevel)) ownReadings = [registerA];
+  ownReadings = stillOwn(ownReadings, registerA, isSettled());
+}
+
+/**
+ * The first reading of a live loop. Returns the rung to go on from: the one of that reading, or a
+ * lower one that this process sent before and that may not be shown yet.
+ */
+function seedFrom(registerA: number, levels: number[]): number {
+  ownReadings = [registerA, ...stillOwn(ownReadings, registerA, isSettled()).slice(1)];
+  return Math.min(...ownReadings.map(a => rungOf(levels, a)));
+}
+
+/** The rung a reading stands for. A negative register is Victron's "no limit". */
+function rungOf(levels: number[], registerA: number): number {
+  return nearestLevel(levels, registerA < 0 ? Infinity : registerA);
 }
 
 /** Run one control tick. Never throws. `settingsOverride` is for tests; production uses activeSettings. */
@@ -353,7 +394,7 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   const { level: observedLevel, changedAt, error: readError } = await readRegister(settings, currentEntity);
   // A negative register is Victron's "no limit".
   const observedA = observedLevel !== null && observedLevel < 0 ? Infinity : observedLevel;
-  const observedRung = observedA === null ? null : nearestLevel(cfg.currentLevels, observedA);
+  const observedRung = observedLevel === null ? null : rungOf(cfg.currentLevels, observedLevel);
   const seen = { maxCellVoltage, observedLevel, missingPacks, timestampMs: nowMs };
 
   // Clean startup: seed the command level from the observed register. Normally we
@@ -363,9 +404,8 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   // later (matters after every boot, settings save, or re-enable).
   if (lastCommandLevel === null) {
     if (observedLevel !== null && observedRung !== null) {
-      lastCommandLevel = observedRung;
+      lastCommandLevel = cfg.dryRun ? observedRung : seedFrom(observedLevel, cfg.currentLevels);
       lastChangeMs = nowMs;
-      if (!cfg.dryRun) ownReadings.push(observedLevel);
       if (maxCellVoltage <= cfg.reduceVoltage) {
         return record({
           ...seen, status: 'seeded', reason: 'boot seed — no write on first tick',
@@ -378,22 +418,28 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
         reason: readError === null ? 'charge-current register unavailable (cannot seed) → hold' : 'charge-current read failed (cannot seed)',
       });
     }
-  } else if (unconfirmedWrite && observedRung !== null && observedRung < lastCommandLevel) {
-    // The unconfirmed level did arrive: go on from there, or nothing would raise it again.
-    lastCommandLevel = observedRung;
-    lastChangeMs = nowMs;
-  } else if (!cfg.dryRun && observedLevel !== null) {
-    noteAgreement(observedLevel);
+  } else if (!cfg.dryRun && observedLevel !== null && observedRung !== null) {
+    const isEarlierLevel = earlierLevelMayShow && cfg.currentLevels.includes(observedLevel);
+    // Only now: what this first look after the settle time finds can have come before its end.
+    if (isSettled()) earlierLevelMayShow = false;
+    if (isEarlierLevel && !ownReadings.some(a => isSameA(a, observedLevel))) ownReadings = [observedLevel];
+    noteReading(observedLevel);
+    if ((unconfirmedWrite || isEarlierLevel) && observedRung < lastCommandLevel) {
+      // A level that was not counted with did arrive: go on from there, or nothing would raise it again.
+      lastCommandLevel = observedRung;
+      lastChangeMs = nowMs;
+    }
   }
   if (observedRung !== null) unconfirmedWrite = false;
-  if (openRaise && observedLevel !== null) openRaise = checkRaise(openRaise, observedLevel, changedAt);
+  if (openRaise) openRaise = checkRaise(openRaise, observedLevel, changedAt);
 
-  // A raise that got lost: decide again from the rung it started from, after a growing wait.
-  const lostRaise = openRaise?.lost && !cfg.dryRun && maxCellVoltage < cfg.restoreVoltage ? openRaise : null;
-  const dwellMs = Math.max(cfg.stabilizationSeconds * 1000, lostRaise ? repeatAfterMs(lostRaise.sent) : 0);
+  // A raise that the register does not follow: decide again from the rung it started from, after
+  // a growing wait.
+  const unfollowedRaise = openRaise && !cfg.dryRun && maxCellVoltage < cfg.restoreVoltage ? openRaise : null;
+  const dwellMs = Math.max(cfg.stabilizationSeconds * 1000, unfollowedRaise ? repeatAfterMs(unfollowedRaise.sent) : 0);
   const dwellElapsed = (nowMs - lastChangeMs) >= dwellMs;
   // Not seeded here means emergency with an unreadable register: assume no limit.
-  const currentLevel = lostRaise?.fromLevel ?? lastCommandLevel ?? nearestLevel(cfg.currentLevels, Infinity);
+  const currentLevel = unfollowedRaise?.fromLevel ?? lastCommandLevel ?? nearestLevel(cfg.currentLevels, Infinity);
   const decision: BatteryChargeDecision = decideBatteryChargeLevel(
     { maxCellVoltage, currentLevel, dwellElapsed },
     cfg,
@@ -457,9 +503,10 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   }
 
   // Live write. A call that fails (a timeout) may still have arrived.
-  if (!ownReadings.includes(decision.level)) ownReadings.push(decision.level);
-  if (lostRaise) {
-    lostRaise.sent += 1;
+  if (ownReadings.length === 0) ownReadings = [observedLevel ?? currentLevel];
+  if (ownReadings.at(-1) !== decision.level) ownReadings.push(decision.level);
+  if (unfollowedRaise) {
+    unfollowedRaise.sent += 1;
     lastChangeMs = nowMs;
   }
   try {
@@ -467,7 +514,7 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   } catch (err) {
     return record({ ...seen, status: 'error', reason: `charge-current write failed (${decision.reason})`, error: msg(err), targetLevel: decision.level });
   } finally {
-    lastSentAtMs = Date.now();
+    noteSent();
   }
   if (observedA === null && (readError === null || lastCommandLevel === null)) {
     // Accepted by Home Assistant, but not necessarily by the register: not a command given.
@@ -479,7 +526,7 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   openRaise = null;
   if (observedLevel !== null && observedA !== null && observedA < decision.level) {
     const raise: OpenRaise = {
-      fromLevel: currentLevel, registerA: observedLevel, changedAt, sent: lostRaise?.sent ?? 1, lost: false,
+      fromLevel: currentLevel, registerA: observedLevel, changedAt, sent: unfollowedRaise?.sent ?? 1, stood: false, lost: false,
     };
     openRaise = raise;
     void lookAfterRaise(raise, settings, currentEntity);
@@ -503,18 +550,17 @@ function isLive(cfg: BatteryChargeControlConfig | undefined): boolean {
   return cfg !== undefined && cfg.enabled && !cfg.dryRun;
 }
 
-/** Two readings of the same current; registers hold whole amps. */
-function isSameA(a: number, b: number): boolean {
-  return Math.abs(a - b) < 1;
-}
-
 /**
- * The readings below the top rung that are the live loop's doing. A loop that never got to
- * read the register stands for an earlier process as well, which may have left any rung.
+ * What a release has to look for (see ownReadings); empty when none of it is below the top rung.
+ * A loop that never got to read the register, or not long enough, stands for an earlier process as
+ * well, which may have left any rung.
  */
 function readingsLeft(levels: number[]): number[] {
-  const own = lastCommandLevel === null ? [...ownReadings, ...levels] : ownReadings;
-  return own.filter(a => a >= 0 && nearestLevel(levels, a) < Math.max(...levels));
+  const topA = Math.max(...levels);
+  const own = lastCommandLevel === null || earlierLevelMayShow ? [...ownReadings, ...levels] : ownReadings;
+  // A reading on the top rung, such as an owner's 300 A, is not a limit of ours.
+  const left = own.map(a => (rungOf(levels, a) < topA ? a : topA));
+  return left.some(a => a < topA) ? left : [];
 }
 
 /** Live → off or dry run: from here on nothing else raises the register again. */
@@ -529,7 +575,7 @@ function openRelease(previousSettings: Settings, previousCfg: BatteryChargeContr
   const opened = newRelease({ register, leftA: readingsLeft(levels), sinceMs: nowMs, savedAtMs: 0 });
   // A tick still running on the old settings can write one more rung.
   opened.lastTick = inFlightTick && inFlightTick.then(() => {
-    opened.leftA = [...new Set([...opened.leftA, ...readingsLeft(levels)])];
+    opened.leftA = readingsLeft(levels);
     opened.savedAtMs = 0;
   });
   if (opened.leftA.length === 0 && !opened.lastTick) return;
@@ -539,7 +585,8 @@ function openRelease(previousSettings: Settings, previousCfg: BatteryChargeContr
 
 function newRelease(saved: ChargeReleaseRecord): ChargeRelease {
   return {
-    ...saved, lastTick: null, sent: 0, nextSendAtMs: 0, nextCheckAtMs: 0, registerA: null, reason: NOT_CHECKED_YET,
+    ...saved, lastTick: null, sent: 0, wroteOverChange: null, isSetBack: false,
+    nextSendAtMs: 0, nextCheckAtMs: 0, registerA: null, reason: NOT_CHECKED_YET,
   };
 }
 
@@ -609,25 +656,35 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
   // The packs on every check, also while the register is away: a pack that goes high and
   // then missing in that time still has to hold the current down.
   const packs = await readPacks(settings, voltageSources(settings, cfg));
-  const { level, error } = await readRegister(settings, r.register);
+  const { level, changedAt, error } = await readRegister(settings, r.register);
   if (isStopped()) return;
   r.registerA = level;
   if (level === null) {
+    // After an outage last_changed says nothing about our write any more: giving back comes first.
+    r.wroteOverChange = null;
     return waitFor(error === null
       ? 'the charge-current register is unavailable'
       : `the charge-current register cannot be read (${error})`);
   }
   // A negative register is Victron's "no limit".
-  const isAtTop = level < 0 || level >= topA;
-  if (isAtTop || !r.leftA.some(a => isSameA(a, level))) {
-    // Once the release itself has written, everything before that has arrived.
-    if (r.sent === 0 && lastSentAtMs !== null && Date.now() - lastSentAtMs < COMMAND_SETTLE_MS) {
+  const registerA = level < 0 ? topA : level;
+  const leftA = stillOwn(r.leftA, registerA, isSettled());
+  if (registerA >= topA || !leftA.some(a => isSameA(a, registerA))) {
+    if (!isSettled() && leftA.slice(1).some(a => a < topA)) {
       return waitFor('the last command may still be on its way to the register');
     }
     // A dry run goes on from the register as it is now.
-    if (isAtTop) lastCommandLevel = topA;
-    return closeRelease(`the register reads ${level}A${isAtTop ? '' : ', set by somebody else'}`);
+    if (registerA >= topA) lastCommandLevel = topA;
+    return closeRelease(`the register reads ${level}A${registerA >= topA ? '' : ', set by somebody else'}`);
   }
+  if (leftA.length < r.leftA.length) {
+    // One of our own levels arrived. A restart has to know as well that the ones before it are gone.
+    Object.assign(r, { leftA, wroteOverChange: r.wroteOverChange === null ? null : changedAt, savedAtMs: 0 });
+    saveRecordIfDue(r);
+  } else if (r.wroteOverChange !== null && changedAt !== r.wroteOverChange && !isSettled()) {
+    r.isSetBack = true;
+  }
+  if (r.isSetBack) return waitFor(`${level}A again after ${topA}A was sent, so somebody else set it`);
 
   const held = releaseHeldBy(packs, cfg.restoreVoltage);
   if (held !== null) return waitFor(held);
@@ -636,11 +693,16 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
   // Counted before the call, so a save during it cannot send the same again.
   r.sent += 1;
   r.nextSendAtMs = Date.now() + repeatAfterMs(r.sent);
+  r.wroteOverChange = changedAt;
+  if (r.leftA.at(-1) !== topA) r.leftA = [...r.leftA, topA];
+  noteSent();
   waitFor(`${topA}A sent, waiting for the register to follow`, repeatAfterMs(1));
   try {
     await writeRegister(settings, r.register, topA);
     lastWriteAtMs = Date.now();
     console.info(`[battery-charge-controller] ${cfg.enabled ? 'dry-run' : 'disabled'}: charge current restored ${level}A → ${topA}A (top rung), not confirmed yet`);
+    // Home Assistant ignores a call to an entity that is unavailable, even for a moment.
+    if ((await readRegister(settings, r.register)).level === null) r.wroteOverChange = null;
   } catch (err) {
     r.reason = `${topA}A could not be sent (${msg(err)})`;
     console.warn(`[battery-charge-controller] restoring the top rung (${topA}A) failed: ${msg(err)}; will retry`);
@@ -697,10 +759,18 @@ export function startBatteryChargeController(settings: Settings): Promise<void> 
 
   let takenOver: ChargeRelease | null = null;
   if (isLive(cfg)) {
-    // The loop raises the register itself, step by step.
-    takenOver = release;
+    if (release || isFirstStart) recordWritten = clearChargeRelease();
+    if (isFirstStart) {
+      // For as long as a level that an earlier process sent just now can take to show.
+      lastSentAtMs = Date.now() - COMMAND_SETTLE_MS + SHOWN_LATE_MS;
+      earlierLevelMayShow = true;
+    } else if (!wasLive && isSettled()) {
+      earlierLevelMayShow = false;
+    }
+    // The loop raises the register itself, step by step. A release that only waits for what an
+    // earlier process may have sent has nothing to hand over.
+    takenOver = earlierLevelMayShow ? null : release;
     release = null;
-    if (takenOver || isFirstStart) recordWritten = clearChargeRelease();
   } else if (isFirstStart) {
     resumeRelease();
   } else if (wasLive) {
@@ -713,14 +783,15 @@ export function startBatteryChargeController(settings: Settings): Promise<void> 
     wasEnabled = false;
     return recordWritten;
   }
+  // Until the loop has read the register itself, these values are still ours to give back.
+  const own = earlierLevelMayShow ? ownReadings : takenOver?.leftA ?? [];
   // Reset ownership/seed state only on a genuine disabled→enabled transition (or when the
   // loop takes over from a release), not on every settings save while already enabled
   // (which would re-open the seed window). Tracked via `wasEnabled` because the settings
   // route stops the loop before calling start, so `intervalHandle` is always null here and
   // can't signal "was running".
   if (!wasEnabled || takenOver) resetLoopState();
-  // Until the loop has read the register itself, these values are still ours to give back.
-  if (takenOver) ownReadings = [...takenOver.leftA];
+  if (isLive(cfg) && !wasLive) ownReadings = [...own];
   wasEnabled = true;
   const sec = tickSeconds(cfg);
   console.log(`[battery-charge-controller] started (every ${sec}s, dryRun=${cfg.dryRun})`);
