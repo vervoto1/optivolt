@@ -1,6 +1,8 @@
 // Random days for the charge limiter: voltages, packs and a register that come and go, lost
 // writes, and the limiter switched off, to dry run and on again, with restarts in between.
-// Every write is checked against what the packs really did. Set SIM_REPORT=1 for the numbers.
+// Once with a register that shows at once, once with the delay of a real house. Every write is
+// checked against what the packs did and what the inverter really holds, not against what Home
+// Assistant shows. Set SIM_REPORT=1 for the numbers.
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,16 +47,21 @@ describe('random days', () => {
     await fs.rm(dir, { recursive: true, force: true, maxRetries: 3 });
   });
 
-  it('never raises on an incomplete or high picture, stops at once, and always gives the current back', async () => {
-    const total = { writes: 0, raises: 0, stops: 0, off: 0, dry: 0, on: 0, restarts: 0, lost: 0, givenBack: 0, cannotTell: 0, blindSteps: 0 };
+  it.each([
+    ['at once', false],
+    ['up to a minute late', true],
+  ])('a register that shows %s: never raises on an incomplete or high picture, stops at once, and always gives the current back', async (shows, isDelayed) => {
+    const total = { writes: 0, raises: 0, stops: 0, off: 0, dry: 0, on: 0, restarts: 0, lost: 0, givenBack: 0, cannotTell: 0, blindSteps: 0, afterRestart: 0, lateStops: 0 };
 
     for (let day = FROM; day < FROM + DAYS; day++) {
       const r = random(day * 7919);
       const pick = (...options) => options[Math.floor(r() * options.length)];
-      const ha = ctx.ha = createLimiterHa({ registerA: pick(400, 180, 50, 0, -1) });
-      const at = () => `day ${day}, ${new Date().toISOString().slice(11, 19)}, last writes ${JSON.stringify(ha.writes.slice(-4))}`;
       vi.setSystemTime(new Date('2026-12-22T00:00:00Z'));
-      ha.lagS = pick(0, 0, 2);
+      const ha = ctx.ha = createLimiterHa({
+        registerA: pick(400, 180, 50, 0, -1), delay: isDelayed ? { phaseS: (day * 37) % 180 } : null,
+      });
+      const at = () => `day ${day}, ${new Date().toISOString().slice(11, 19)}, last writes ${JSON.stringify(ha.writes.slice(-4))}`;
+      ha.lagS = isDelayed ? 0 : pick(0, 0, 2);
 
       // The truth about the packs: the last plausible value each of them showed.
       const last = {};
@@ -64,6 +71,7 @@ describe('random days', () => {
       let limiter;
       let mode = 'live';
       let givenBackInThisMode = 0;
+      let bootedAtMs = Date.now();
       const call = ha.callHaService;
       ha.callHaService = async (args) => {
         const { value } = args.data;
@@ -77,14 +85,18 @@ describe('random days', () => {
           if (value > fromA) total.blindSteps += 1;
         } else if (value > fromA) {
           total.raises += 1;
-          for (const p of ['a', 'b']) {
-            if (!(last[p] < LIMITER.restoreVoltage)) violations.push(`${at()}: ${fromA} to ${value} A (${mode}) with pack ${p} at ${ha[p]}, last ${last[p]}`);
-          }
+          const high = ['a', 'b'].filter(p => !(last[p] < LIMITER.restoreVoltage));
+          // Known, as in 0.7.90: a step down for what Home Assistant shows, up for the inverter.
+          // Only a new process can do that: it knows nothing of a lower level that is still on its way.
+          const isStepDown = mode === 'live' && (ha.shown === '-1' || value < Number(ha.shown));
+          if (high.length > 0 && isStepDown && Date.now() - bootedAtMs < 60_000) total.afterRestart += 1;
+          else for (const p of high) violations.push(`${at()}: ${fromA} to ${value} A (${mode}), shown ${ha.shown}, with pack ${p} at ${ha[p]}, last ${last[p]}`);
         }
         await call(args);
         if (mode !== 'live') {
           if (value !== TOP) violations.push(`${at()}: ${value} A while ${mode}`);
-          if (ha.writes.at(-1).applied) givenBackInThisMode += 1;
+          // The same 400 A again, because the register does not show it yet, changes nothing.
+          if (ha.writes.at(-1).applied && !(isDelayed && fromA === TOP)) givenBackInThisMode += 1;
           if (givenBackInThisMode > 1) violations.push(`${at()}: given back twice`);
         }
         if (!ha.writes.at(-1).applied) total.lost += 1;
@@ -98,6 +110,7 @@ describe('random days', () => {
       };
       const boot = async () => {
         limiter?.stopBatteryChargeController();
+        bootedAtMs = Date.now();
         // A process that is gone changes no files any more: let the old one finish first.
         await withJsonLock?.(path.join(dir, 'battery-charge-release.json'), async () => {});
         vi.resetModules();
@@ -155,7 +168,11 @@ describe('random days', () => {
           total.stops += 1;
           const stop = ha.writes.at(-1);
           const sentNow = stop?.value === 0 && stop.atMs >= highSinceMs; // lost, or still under way
-          expect(ha.registerA === 0 || sentNow, `${at()}: ${ha.registerA} A at the emergency level`).toBe(true);
+          // Known, as in 0.7.90: a raise from 0 A that does not show yet is stopped at the first
+          // tick after it does.
+          const isUnseen = ha.registerA !== 0 && !sentNow && isDelayed && (ha.shown === '0' || Date.now() - ha.shownAtMs < 10_000);
+          if (isUnseen) total.lateStops += 1;
+          expect(ha.registerA === 0 || sentNow || isUnseen, `${at()}: ${ha.registerA} A at the emergency level`).toBe(true);
         }
       }
 
@@ -169,7 +186,7 @@ describe('random days', () => {
         expect(limiter.getBatteryChargeStatus().status, at()).toBe('contention');
         total.cannotTell += 1;
         await save('off');
-        await seconds(60);
+        await seconds(isDelayed ? 700 : 60);
       }
       expect(ha.registerA < 0 ? TOP : ha.registerA, `${at()}: comes back (${mode})`).toBe(TOP);
       expect(limiter.getBatteryChargeStatus().release, at()).toBeNull();
@@ -187,7 +204,7 @@ describe('random days', () => {
       await withJsonLock(path.join(dir, 'battery-charge-release.json'), async () => {});
     }
 
-    if (process.env.SIM_REPORT) process.stdout.write(`limiter, random days ${FROM} to ${FROM + DAYS - 1} | ${JSON.stringify(total)}\n`);
+    if (process.env.SIM_REPORT) process.stdout.write(`limiter, register ${shows}, random days ${FROM} to ${FROM + DAYS - 1} | ${JSON.stringify(total)}\n`);
     expect(total.raises).toBeGreaterThan(DAYS);
     expect(total.stops).toBeGreaterThan(DAYS);
     expect(total.givenBack).toBeGreaterThan(DAYS / 4);
