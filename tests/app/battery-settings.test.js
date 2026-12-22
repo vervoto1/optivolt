@@ -121,15 +121,19 @@ describe('battery settings — live status rendering', () => {
     expect(document.getElementById('bcc-status').textContent).toBe(expected);
   });
 
-  it('does not claim a level while the register cannot be read', async () => {
+  it.each([
+    ['cannot be read', null, 'the charge-current register is unavailable'],
+    ['still shows the top level', 400, 'the last command may still be on its way to the register'],
+    ['still shows no limit', -1, 'the last command may still be on its way to the register'],
+  ])('does not claim a level while the register %s', async (_name, registerA, reason) => {
     fetchBatteryStatus.mockResolvedValue({
-      charge: { enabled: false, release: { registerA: null, topLevel: 400, since: '2026-12-22T12:00:00.000Z', reason: 'the charge-current register is unavailable' } },
+      charge: { enabled: false, release: { registerA, topLevel: 400, since: '2026-12-22T12:00:00.000Z', reason } },
       balance: { enabled: false },
     });
     initBatterySettings();
     await flush();
     expect(document.getElementById('bcc-status').textContent)
-      .toBe('Status: disabled · current may still be limited: the charge-current register is unavailable');
+      .toBe(`Status: disabled · current may still be limited: ${reason}`);
   });
 
   it('shows "no BMS data yet" when balance is enabled but has no batteries', async () => {

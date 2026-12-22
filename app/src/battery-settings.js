@@ -20,7 +20,10 @@ function fmtV(v) {
 /** A limiter that is off or in dry run can still have to give the current back. */
 function releaseText(release) {
   if (!release) return "";
-  const limit = release.registerA != null ? `still limited to ${release.registerA}A` : "may still be limited";
+  const { registerA, topLevel } = release;
+  // The top level, or no limit (negative), can be old news: a lower level may be on its way.
+  const isLow = registerA != null && registerA >= 0 && registerA !== topLevel;
+  const limit = isLow ? `still limited to ${registerA}A` : "may still be limited";
   return ` · current ${limit}: ${release.reason}`;
 }
 
