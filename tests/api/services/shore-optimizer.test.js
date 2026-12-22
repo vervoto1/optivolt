@@ -28,6 +28,7 @@ import { getCurrentSlotMode } from '../../../api/services/planner-service.ts';
 import { getPvCurtailmentStatus } from '../../../api/services/pv-curtailment.ts';
 import {
   getShoreOptimizerStatus,
+  resetShoreOptimizerState,
   startShoreOptimizer,
   stopShoreOptimizer,
 } from '../../../api/services/shore-optimizer.ts';
@@ -72,6 +73,7 @@ describe('shore-optimizer service', () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.clearAllMocks();
+    resetShoreOptimizerState();
     subscriptions.clear();
     unsubscribeFns.length = 0;
     getCurrentSlotMode.mockReturnValue('grid_charge');
@@ -157,7 +159,7 @@ describe('shore-optimizer service', () => {
     });
   });
 
-  it('blocks when the current DESS slot is not grid charge', async () => {
+  it('gives the limit back when the current DESS slot is not grid charge', async () => {
     getCurrentSlotMode.mockReturnValue('idle');
     startShoreOptimizer(makeSettings());
     await flushPromises();
@@ -168,10 +170,11 @@ describe('shore-optimizer service', () => {
 
     await vi.advanceTimersByTimeAsync(3000);
 
-    expect(writeVictronSetting).not.toHaveBeenCalled();
+    expect(writeVictronSetting).toHaveBeenCalledTimes(1);
+    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab6bd28' });
   });
 
-  it('blocks while PV curtailment owns an active PV disable', async () => {
+  it('gives the limit back, then blocks, while PV curtailment owns an active PV disable', async () => {
     getPvCurtailmentStatus.mockReturnValue({ enabled: true, ownsDisable: true });
     startShoreOptimizer(makeSettings());
     await flushPromises();
@@ -180,6 +183,12 @@ describe('shore-optimizer service', () => {
     emit('N/c0619ab6bd28/battery/512/Dc/0/Power', 500);
     emit('N/c0619ab6bd28/multi/6/Pv/0/MppOperationMode', 1);
 
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(writeVictronSetting).toHaveBeenCalledWith('multi/6/Ac/In/1/CurrentLimit', 25, { serial: 'c0619ab6bd28' });
+
+    writeVictronSetting.mockClear();
+    emit('N/c0619ab6bd28/multi/6/Ac/In/1/CurrentLimit', 25);
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(writeVictronSetting).not.toHaveBeenCalled();

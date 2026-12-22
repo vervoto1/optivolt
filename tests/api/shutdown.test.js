@@ -11,6 +11,7 @@ function makeDeps(overrides = {}) {
   const deps = {
     stopTimers: vi.fn(() => { order.push('stopTimers'); }),
     restorePv: vi.fn(async () => { order.push('restorePv'); }),
+    releaseShoreLimit: vi.fn(async () => {}),
     closeMqtt: vi.fn(async () => { order.push('closeMqtt'); }),
     exit: vi.fn((code) => { order.push(`exit:${code}`); }),
     ...overrides,
@@ -43,6 +44,39 @@ describe('createShutdown', () => {
     expect(order).toEqual(['stopTimers', 'restorePv', 'closeMqtt', 'exit:0']);
     expect(deps.restorePv).toHaveBeenCalledWith(SHUTDOWN_RESTORE_TIMEOUT_MS);
     expect(deps.closeMqtt).toHaveBeenCalledWith(SHUTDOWN_MQTT_CLOSE_TIMEOUT_MS);
+  });
+
+  it('gives the grid limit back beside the PV restore, not before it, and closes MQTT after both', async () => {
+    const { deps, order } = makeDeps();
+    Object.assign(deps, {
+      restorePv: vi.fn(async () => {
+        order.push('restorePv');
+        await new Promise((resolve) => { setTimeout(resolve, 200); });
+        order.push('restorePv done');
+      }),
+      releaseShoreLimit: vi.fn(async () => {
+        order.push('releaseShoreLimit');
+        await new Promise((resolve) => { setTimeout(resolve, 500); });
+        order.push('releaseShoreLimit done');
+      }),
+    });
+    const done = createShutdown(deps)('SIGTERM');
+    await vi.advanceTimersByTimeAsync(500);
+    await done;
+
+    expect(order).toEqual([
+      'stopTimers', 'restorePv', 'releaseShoreLimit', 'restorePv done', 'releaseShoreLimit done', 'closeMqtt', 'exit:0',
+    ]);
+    expect(deps.releaseShoreLimit).toHaveBeenCalledWith(SHUTDOWN_RESTORE_TIMEOUT_MS);
+  });
+
+  it('still restores PV, closes MQTT and exits 0 when the grid limit release throws', async () => {
+    const { deps, order } = makeDeps({
+      releaseShoreLimit: vi.fn(async () => { throw new Error('release boom'); }),
+    });
+    await createShutdown(deps)('SIGTERM');
+    expect(order).toEqual(['stopTimers', 'restorePv', 'closeMqtt', 'exit:0']);
+    expect(console.warn).toHaveBeenCalledWith('[shutdown] grid limit release failed:', 'release boom');
   });
 
   it('a second signal does not re-run the shutdown', async () => {
