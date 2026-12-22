@@ -43,6 +43,7 @@ Plan and control a home energy system with forecasts, dynamic tariffs, and a day
    *(Note: OptiVolt automatically connects to the internal HA WebSocket API using the supervisor token to fetch historical sensor data.)*
 4. **Start and verify:**
    Start the OptiVolt add-on, open the UI, and verify that data (time series, prices, SoC, etc.) is being fetched correctly.
+5. **Only if something else calls the API** (an automation, a script, a browser outside Home Assistant): set an API token, see [API access](#api-access).
 
 **Alternative: manual rsync deployment** — If you prefer to deploy from a local clone rather than using the GHCR image, expose the HA `/addons` directory via the Samba share add-on, mount it on your computer, and sync with:
 ```bash
@@ -68,13 +69,33 @@ The web UI ships a precompiled Tailwind stylesheet (`app/vendor/tailwind.css`). 
 - `DATA_DIR` (default `<repo>/data`); stores `settings.json`, `data.json`, and `prediction-config.json`
 - `VRM_INSTALLATION_ID`, `VRM_TOKEN` (enable VRM refresh routes)
 - `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` (optional; required to push Dynamic ESS schedules)
+- `API_TOKEN` (optional): every request then needs this token, see [API access](#api-access). Without it the server is open to anyone who can reach the port and says so once at startup; set `HOST=127.0.0.1` to serve only this machine
 - `MQTT_TLS` (`true`/`1` to enable TLS; default port becomes 8883), `MQTT_TLS_INSECURE` (`true`/`1` to skip certificate verification)
 
 Create a `.env.local` file in the project root to set these variables for local development.
 
+## API access
+
+The OptiVolt panel in the Home Assistant sidebar uses Home Assistant's own login and needs no setup. Every other request to the add-on, for the web page as well as the API, needs the token from the add-on option `api_token`. Without the option set, such a request gets a `401`.
+
+1. In the add-on's **Configuration** tab, turn on **Show unused optional configuration options**, set **API token** to a long random value (for example from `openssl rand -hex 32`) and restart the add-on.
+2. Put the same value in Home Assistant's `secrets.yaml`, with `Bearer ` in front of it:
+   ```yaml
+   optivolt_authorization: "Bearer YOUR_API_TOKEN"
+   ```
+3. Send it with every call, as the examples below do with `!secret optivolt_authorization`.
+
+**Address.** Home Assistant reaches the add-on on the add-on network, so no port has to be open: `http://601a68d0-optivolt:3000` when it was installed from this repository, `http://local-optivolt:3000` for a local copy. The add-on's **Info** tab shows the host name.
+
+**Port 3070.** The add-on no longer opens a port on your network by default. To reach it from another device, enter a host port (3070 before) in the **Network** section of the **Configuration** tab. A port you saved there earlier stays as it was, also after an update: clear the field to close it. If you never changed that section, the update closes port 3070. The port speaks plain HTTP, so the token crosses your network unencrypted; don't forward the port to the internet.
+
+**Browser.** Opening the port in a browser shows a login box: any user name, with the token as the password. Changes that a page on another site tries to make with that stored login are refused with a `403`.
+
+`GET /health` answers without a token only from inside the container (its health check).
+
 ## Home Assistant Integration
 
-Optivolt is designed to be coordinated heavily via Home Assistant. Below are the steps and examples to automate its features.
+Optivolt is designed to be coordinated heavily via Home Assistant. Below are the steps and examples to automate its features. The examples that call the API need the token and the address from [API access](#api-access).
 
 ### 1. Trigger the Optimizer Loop
 > **Note:** This step is no longer needed if you enable the built-in auto-calculate timer in Settings. The rest_command below is kept as a manual alternative.
@@ -83,8 +104,10 @@ Optivolt relies on a periodic trigger to fetch new data, calculate a plan, and (
 ```yaml
 rest_command:
   optivolt_calculate:
-    url: "http://localhost:3070/calculate/"
+    url: "http://601a68d0-optivolt:3000/calculate/"
     method: POST
+    headers:
+      authorization: !secret optivolt_authorization
     content_type: "application/json"
     payload: >-
       {
@@ -142,8 +165,10 @@ Call the endpoint `/predictions/forecast/now` periodically from Home Assistant (
 ```yaml
 rest_command:
   optivolt_predict:
-    url: "http://localhost:3070/predictions/forecast/now"
+    url: "http://601a68d0-optivolt:3000/predictions/forecast/now"
     method: GET
+    headers:
+      authorization: !secret optivolt_authorization
 ```
 
 ### 3a. Automatic Strategy Selection (Optional)
@@ -183,8 +208,10 @@ If you don't use VRM for pricing and instead manually push data (by setting data
 ```yaml
 rest_command:
   optivolt_push_prices:
-    url: "http://localhost:3070/data"
+    url: "http://601a68d0-optivolt:3000/data"
     method: POST
+    headers:
+      authorization: !secret optivolt_authorization
     content_type: "application/json"
     payload: >-
       {% set import_data = state_attr('sensor.ecopower_consumption_price', 'consumption_data') %}
@@ -224,7 +251,9 @@ Poll the `/ev/current` endpoint every minute to get the current slot's EV chargi
 
 ```yaml
 rest:
-  - resource: http://localhost:3070/ev/current
+  - resource: http://601a68d0-optivolt:3000/ev/current
+    headers:
+      Authorization: !secret optivolt_authorization
     scan_interval: 60
     sensor:
       - name: "OptiVolt EV Charge Mode"
