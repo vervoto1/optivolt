@@ -63,10 +63,17 @@ describe('decideShoreCurrent', () => {
     expect(result.newA).toBe(9.5);
   });
 
-  it('idles for off, not_available, and unknown MPPT states', () => {
-    expect(decide({ mppOperationMode: 0 }).reason).toBe('mppt_idle');
-    expect(decide({ mppOperationMode: 255 }).reason).toBe('mppt_idle');
+  it('gives the limit back when the solar charger is off or not available', () => {
+    for (const mppOperationMode of [0, 255]) {
+      expect(decide({ mppOperationMode })).toMatchObject({
+        shouldWrite: true, oldA: 10, newA: 25, release: 'solar_charger_off',
+      });
+    }
+  });
+
+  it('holds on an unknown or missing MPPT state', () => {
     expect(decide({ mppOperationMode: 99 }).reason).toBe('mppt_idle');
+    expect(decide({ mppOperationMode: null }).reason).toBe('mppt_idle');
   });
 
   it('blocks when disabled', () => {
@@ -81,15 +88,60 @@ describe('decideShoreCurrent', () => {
     expect(result.reason).toBe('stale_state');
   });
 
-  it('blocks when battery power is below the charging threshold', () => {
-    expect(decide({ batteryPowerW: 199 }).reason).toBe('battery_not_charging');
-    expect(decide({ batteryPowerW: -100 }).reason).toBe('battery_not_charging');
+  it('does not step down while battery power is below the charging threshold', () => {
+    expect(decide({ mppOperationMode: 1, batteryPowerW: 199 }).reason).toBe('battery_not_charging');
+    expect(decide({ mppOperationMode: 1, batteryPowerW: -100 }).reason).toBe('battery_not_charging');
+    expect(decide({ mppOperationMode: 1, batteryPowerW: null }).reason).toBe('battery_not_charging');
   });
 
-  it('blocks non-grid-charge slots when the DESS gate is enabled', () => {
-    const result = decide({ slotMode: 'idle' });
+  it('still steps up while the battery is not charging (a low limit can be the reason it is not)', () => {
+    expect(decide({ currentShoreA: 0, batteryPowerW: -800 })).toMatchObject({ shouldWrite: true, newA: 0.5 });
+  });
+
+  it('gives the limit back at once outside a grid-charge slot', () => {
+    for (const slotMode of ['idle', 'discharge', 'unknown']) {
+      expect(decide({ slotMode, mppOperationMode: 1 })).toMatchObject({
+        shouldWrite: true, oldA: 10, newA: 25, release: 'not_grid_charge_slot',
+      });
+    }
+  });
+
+  it('does not write outside a grid-charge slot when the register is at the maximum or above it', () => {
+    // 24.99 is 25 A after a trip through the register's own rounding.
+    for (const currentShoreA of [25, 24.99, 32]) {
+      const result = decide({ slotMode: 'idle', currentShoreA });
+      expect(result.shouldWrite).toBe(false);
+      expect(result.reason).toBe('dess_not_grid_charge');
+    }
+  });
+
+  it('gives back up to the configured maximum, never above the 25 A safety limit', () => {
+    expect(decide({ slotMode: 'idle', config: { maxShoreA: 16 } }).newA).toBe(16);
+    expect(decide({ slotMode: 'idle', config: { maxShoreA: 200 } }).newA).toBe(25);
+  });
+
+  it('gives the limit back while PV curtailment owns the panels, then stays quiet', () => {
+    expect(decide({ pvCurtailed: true, mppOperationMode: 1 })).toMatchObject({
+      shouldWrite: true, newA: 25, release: 'pv_curtailment_active',
+    });
+    expect(decide({ pvCurtailed: true, mppOperationMode: 1, currentShoreA: 25 }).reason).toBe('pv_curtailment_active');
+  });
+
+  it('gives the limit back on a fresh register reading alone; other stale readings do not block it', () => {
+    expect(decide({ slotMode: 'idle', stateFresh: false, batteryPowerW: null, mppOperationMode: null }))
+      .toMatchObject({ shouldWrite: true, newA: 25 });
+  });
+
+  it('never writes on a missing register reading, also when it wants to give the limit back', () => {
+    const result = decide({ slotMode: 'idle', stateFresh: false, currentShoreA: null });
     expect(result.shouldWrite).toBe(false);
-    expect(result.reason).toBe('dess_not_grid_charge');
+    expect(result.reason).toBe('stale_state');
+  });
+
+  it('holds upward steps after a step down, but not downward ones or a release', () => {
+    expect(decide({ holdUp: true }).reason).toBe('hold_after_step_down');
+    expect(decide({ holdUp: true, mppOperationMode: 1 }).newA).toBe(9.5);
+    expect(decide({ holdUp: true, slotMode: 'idle' }).newA).toBe(25);
   });
 
   it('allows non-grid-charge slots when the DESS gate is disabled', () => {

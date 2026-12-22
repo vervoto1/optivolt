@@ -353,11 +353,23 @@ export function createOptimizerController({ els, services = {} }) {
   // to the error message when the save failed, else null (also when there was
   // nothing to save).
   function savePendingConfig() {
-    const run = saveChain.then(saveDirtySettings);
+    const run = saveChain.then(saveDirtySettings).then((settingsError) => {
+      showSaveResult(settingsError);
+      return settingsError;
+    });
     // saveDirtySettings never rejects; this keeps the chain alive even if it
     // ever did, so one broken save cannot block every later one.
     saveChain = run.catch(keepSaveChainAlive);
     return run;
+  }
+
+  // Show a save that was refused or failed on every tab: a refused field keeps
+  // the typed value, and the status line is on the Optimizer tab only. The bar
+  // goes away with the save that carries everything again.
+  function showSaveResult(settingsError) {
+    if (!els.saveStatus) return;
+    els.saveStatus.textContent = settingsError == null ? "" : `Settings not saved: ${settingsError}`;
+    els.saveStatus.hidden = settingsError == null;
   }
 
   // POST the edited keys' current form values as a partial patch; the server

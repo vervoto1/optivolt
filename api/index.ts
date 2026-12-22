@@ -3,7 +3,7 @@ import { accessWarning } from './access-guard.ts';
 import { startAutoCalculate, stopAutoCalculate } from './services/auto-calculate.ts';
 import { startDessPriceRefresh, stopDessPriceRefresh } from './services/dess-price-refresh.ts';
 import { reconcilePvCurtailmentAtBoot, startPvCurtailment, stopPvCurtailment } from './services/pv-curtailment.ts';
-import { startShoreOptimizer, stopShoreOptimizer } from './services/shore-optimizer.ts';
+import { releaseShoreLimitOnShutdown, startShoreOptimizer, stopShoreOptimizer } from './services/shore-optimizer.ts';
 import { startEvActuator, stopEvActuator } from './services/ev-actuator-service.ts';
 import { startBatteryChargeController, stopBatteryChargeController } from './services/battery-charge-controller.ts';
 import { startBalanceTuner, stopBalanceTuner } from './services/balance-tuner.ts';
@@ -28,6 +28,7 @@ const shutdown = createShutdown({
     stopPredictionAutoSelect();
   },
   restorePv: (restoreTimeoutMs) => stopPvCurtailment({ restoreTimeoutMs }),
+  releaseShoreLimit: (timeoutMs) => releaseShoreLimitOnShutdown({ timeoutMs }),
   closeMqtt: (timeoutMs) => shutdownVictronClient({ timeoutMs }),
   exit: (code) => process.exit(code),
 });
