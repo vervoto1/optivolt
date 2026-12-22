@@ -5,8 +5,10 @@
 # builds (prediction adjustments + the adaptive-learning calibration).
 #
 #   scripts/prod-solver-gate.sh <addon-host[:port]>
-#       fetches GET /data, /settings and /plan-accuracy/calibration (port 3070;
-#       all three only read on the server)
+#       fetches GET /data, /settings and /plan-accuracy/calibration (port 3070
+#       unless given; all three only read on the server). The add-on's api_token
+#       is read from the environment variable OPTIVOLT_API_TOKEN; it is never an
+#       argument, because every user of this machine can read those.
 #   scripts/prod-solver-gate.sh <data.json> <settings.json> [calibration.json [ev-calibration.json]]
 #       uses files copied from the add-on's /data
 #
@@ -29,12 +31,30 @@ trap 'rm -rf "$work"' EXIT
 
 strip_token='let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const o=JSON.parse(s);delete o.haToken;process.stdout.write(JSON.stringify(o))})'
 snapshot=()
+
+api_token="${OPTIVOLT_API_TOKEN:-}"
+unset OPTIVOLT_API_TOKEN # not for the programs started below
+# GET $1 from the add-on. curl reads the header from a pipe, not from its arguments.
+fetch() {
+  local rc=0
+  if [[ -n "$api_token" ]]; then
+    curl -fsS -m 15 -H @<(printf 'Authorization: Bearer %s\n' "$api_token") "$1" || rc=$?
+  else
+    curl -fsS -m 15 "$1" || rc=$?
+  fi
+  # 22: an HTTP error status.
+  if [[ $rc -eq 22 ]]; then
+    echo "hint: on a 401, set OPTIVOLT_API_TOKEN to the add-on's api_token" >&2
+  fi
+  return "$rc"
+}
+
 if [[ $# -eq 1 ]]; then
   host="$1"
   [[ "$host" == *:* ]] || host="$host:3070"
-  curl -fsS -m 15 "http://$host/data" -o "$work/data.json"
-  curl -fsS -m 15 "http://$host/settings" | node -e "$strip_token" > "$work/settings.json"
-  if curl -fsS -m 15 "http://$host/plan-accuracy/calibration" -o "$work/calibration.json"; then
+  fetch "http://$host/data" > "$work/data.json"
+  fetch "http://$host/settings" | node -e "$strip_token" > "$work/settings.json"
+  if fetch "http://$host/plan-accuracy/calibration" > "$work/calibration.json"; then
     snapshot+=(--calibration "$work/calibration.json")
   else
     echo "warning: could not fetch /plan-accuracy/calibration; the gate runs uncalibrated" >&2
@@ -50,7 +70,7 @@ elif [[ $# -ge 2 && $# -le 4 ]]; then
     snapshot+=(--calibration "$work/calibration-$i.json")
   done
 else
-  sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 
