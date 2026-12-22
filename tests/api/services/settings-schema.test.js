@@ -781,6 +781,113 @@ describe('settings-schema', () => {
       expect(r.batteryChargeControl.controlIntervalSeconds).toBe(5);
     });
 
+    describe('saving limiter voltages', () => {
+      // The merged settings of a save: `previous` with `patch` applied, as the route does it.
+      const save = (patch, storedOver = {}) => {
+        const previous = normalizeSettings({ ...validSettings(), batteryChargeControl: chargeCfg(storedOver) });
+        return normalizeSettings(mergeSettings(previous, { batteryChargeControl: patch }), {
+          savingPatch: { batteryChargeControl: patch },
+          previous,
+        }).batteryChargeControl;
+      };
+      const refusal = (patch, storedOver) => {
+        try {
+          save(patch, storedOver);
+        } catch (err) {
+          expect(err.statusCode).toBe(400);
+          return err.message;
+        }
+        return null;
+      };
+
+      it.each([
+        [{ reduceVoltage: 35 }, 'batteryChargeControl.reduceVoltage (35) must be between 2.5 and 3.65 V'],
+        [{ emergencyVoltage: 0 }, 'batteryChargeControl.emergencyVoltage (0) must be between 2.5 and 3.65 V'],
+        [{ emergencyVoltage: 3.66 }, 'batteryChargeControl.emergencyVoltage (3.66) must be between 2.5 and 3.65 V'],
+        [{ restoreVoltage: 2.49 }, 'batteryChargeControl.restoreVoltage (2.49) must be between 2.5 and 3.65 V'],
+        [{ restoreVoltage: 3.55 }, 'batteryChargeControl.restoreVoltage (3.55) must be below batteryChargeControl.reduceVoltage (3.5)'],
+        [{ reduceVoltage: 3.3 }, 'batteryChargeControl.reduceVoltage (3.3) must be above batteryChargeControl.restoreVoltage (3.4)'],
+        [{ reduceVoltage: 3.4 }, 'batteryChargeControl.reduceVoltage (3.4) must be above batteryChargeControl.restoreVoltage (3.4)'],
+        [{ reduceVoltage: 3.65 }, 'batteryChargeControl.reduceVoltage (3.65) must be below batteryChargeControl.emergencyVoltage (3.64)'],
+        [{ emergencyVoltage: 3.45 }, 'batteryChargeControl.emergencyVoltage (3.45) must be above batteryChargeControl.reduceVoltage (3.5)'],
+      ])('refuses %j, naming the field', (patch, message) => {
+        const stored = { emergencyVoltage: 3.64 };
+        expect(refusal(patch, stored)).toBe(message);
+        // The web page always sends the whole block: the same field is named.
+        expect(refusal({ ...chargeCfg(stored), ...patch }, stored)).toBe(message);
+      });
+
+      it('refuses jumbled voltages instead of sorting them, also without the stored settings at hand', () => {
+        const patch = { restoreVoltage: 3.5, reduceVoltage: 3.4, emergencyVoltage: 3.6 };
+        expect(refusal(patch)).toMatch(/^batteryChargeControl\.restoreVoltage \(3\.5\) must be below /);
+        expect(() => normalizeSettings(
+          { ...validSettings(), batteryChargeControl: chargeCfg(patch) },
+          { savingPatch: { batteryChargeControl: patch } },
+        )).toThrow(/^batteryChargeControl\.restoreVoltage /);
+      });
+
+      it('stores valid voltages as typed, up to the edges of the range', () => {
+        expect(save({ restoreVoltage: 2.5, reduceVoltage: 3, emergencyVoltage: 3.65 }))
+          .toMatchObject({ restoreVoltage: 2.5, reduceVoltage: 3, emergencyVoltage: 3.65 });
+      });
+
+      it('never refuses a patch that leaves the voltages out (switching the limiter off)', () => {
+        const previous = { ...validSettings(), batteryChargeControl: chargeCfg({ emergencyVoltage: 4.5, reduceVoltage: 3.3 }) };
+        const result = normalizeSettings(mergeSettings(previous, { batteryChargeControl: { enabled: false } }), {
+          savingPatch: { batteryChargeControl: { enabled: false } }, previous,
+        });
+        expect(result.batteryChargeControl).toMatchObject({
+          enabled: false, restoreVoltage: 3.3, reduceVoltage: 3.4, emergencyVoltage: 3.65,
+        });
+        expect(() => normalizeSettings(previous, { savingPatch: { idleDrain_W: 30 }, previous })).not.toThrow();
+      });
+
+      it('still loads a stored file with impossible voltages, repaired to a working emergency stop', () => {
+        // What the old sorting stored after typing 35 for 3.5.
+        const loaded = normalizeSettings({
+          ...validSettings(),
+          batteryChargeControl: chargeCfg({ restoreVoltage: 3.4, reduceVoltage: 3.64, emergencyVoltage: 4.5 }),
+        });
+        expect(loaded.batteryChargeControl)
+          .toMatchObject({ restoreVoltage: 3.4, reduceVoltage: 3.64, emergencyVoltage: 3.65 });
+      });
+    });
+
+    describe('saving shore limits', () => {
+      const refusal = (patch, stored = {}) => {
+        const base = validSettings();
+        const previous = normalizeSettings({ ...base, shoreOptimizer: { ...base.shoreOptimizer, ...stored } });
+        try {
+          normalizeSettings(mergeSettings(previous, { shoreOptimizer: patch }), {
+            savingPatch: { shoreOptimizer: patch }, previous,
+          });
+        } catch (err) {
+          expect(err.statusCode).toBe(400);
+          return err.message;
+        }
+        return null;
+      };
+
+      it.each([
+        [{ maxShoreA: 250 }, 'shoreOptimizer.maxShoreA (250) must be between 0 and 25 A'],
+        [{ minShoreA: -1 }, 'shoreOptimizer.minShoreA (-1) must be between 0 and 25 A'],
+        [{ minShoreA: 18 }, 'shoreOptimizer.minShoreA (18) must be below shoreOptimizer.maxShoreA (16)'],
+        [{ maxShoreA: 5 }, 'shoreOptimizer.maxShoreA (5) must be above shoreOptimizer.minShoreA (6)'],
+      ])('refuses %j, naming the field', (patch, message) => {
+        expect(refusal(patch, { minShoreA: 6, maxShoreA: 16 })).toBe(message);
+      });
+
+      it('refuses a cleared maximum (0 A), which would cut the whole house off the grid', () => {
+        expect(refusal({ minShoreA: 0, maxShoreA: 0 }, { minShoreA: 0, maxShoreA: 25 }))
+          .toBe('shoreOptimizer.maxShoreA (0) must be above shoreOptimizer.minShoreA (0)');
+      });
+
+      it('accepts valid limits and patches without them', () => {
+        expect(refusal({ minShoreA: 0, maxShoreA: 25 })).toBeNull();
+        expect(refusal({ enabled: false }, { minShoreA: 10, maxShoreA: 10 })).toBeNull();
+      });
+    });
+
     it('rejects an empty currentLevels array', () => {
       expect(() => normalizeSettings({
         ...validSettings(),

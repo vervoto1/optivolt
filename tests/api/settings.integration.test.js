@@ -139,6 +139,40 @@ describe('Settings route integration', () => {
     expect(res.body.error).toBe('evMinChargeCurrent_A (20) must not be above evMaxChargeCurrent_A (16)');
   });
 
+  it('POST /settings refuses a limiter voltage typo, persists nothing and restarts nothing', async () => {
+    const limiter = {
+      enabled: true, dryRun: false, controlIntervalSeconds: 10,
+      emergencyVoltage: 3.64, reduceVoltage: 3.5, restoreVoltage: 3.4,
+      stabilizationSeconds: 30, currentLevels: [400, 180, 50, 0],
+    };
+    await writeSettings({ batteryChargeControl: limiter });
+    const before = await fs.readFile(path.join(tempDir, 'settings.json'), 'utf8');
+
+    const res = await post(settingsRouter, '/', { batteryChargeControl: { ...limiter, reduceVoltage: 35 } });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('batteryChargeControl.reduceVoltage (35) must be between 2.5 and 3.65 V');
+    expect(await fs.readFile(path.join(tempDir, 'settings.json'), 'utf8')).toBe(before);
+    expect(startAutoCalculate).not.toHaveBeenCalled();
+  });
+
+  it('GET /settings still loads stored limits that a save would refuse', async () => {
+    await writeSettings({
+      batteryChargeControl: {
+        enabled: true, dryRun: false, controlIntervalSeconds: 10,
+        emergencyVoltage: 0, reduceVoltage: 35, restoreVoltage: 3.4,
+        stabilizationSeconds: 30, currentLevels: [400, 0],
+      },
+      shoreOptimizer: { minShoreA: 90, maxShoreA: 5 },
+    });
+
+    const res = await get(settingsRouter, '/');
+
+    expect(res.status).toBe(200);
+    expect(res.body.batteryChargeControl).toMatchObject({ restoreVoltage: 2.5, reduceVoltage: 3.4, emergencyVoltage: 3.65 });
+    expect(res.body.shoreOptimizer).toMatchObject({ minShoreA: 5, maxShoreA: 25 });
+  });
+
   it('GET /settings still loads a stored inverted pair, repaired', async () => {
     await writeSettings({ minSoc_percent: 90, maxSoc_percent: 20 });
 
