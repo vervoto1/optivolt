@@ -7,6 +7,7 @@ import { startEvActuator, stopEvActuator } from './services/ev-actuator-service.
 import { startBatteryChargeController, stopBatteryChargeController } from './services/battery-charge-controller.ts';
 import { startBalanceTuner, stopBalanceTuner } from './services/balance-tuner.ts';
 import { startPredictionAutoSelect, stopPredictionAutoSelect } from './services/prediction-auto-select.ts';
+import { startPlanAlarm, stopPlanAlarm } from './services/plan-alarm.ts';
 import { shutdownVictronClient } from './services/mqtt-service.ts';
 import { loadSettings } from './services/settings-store.ts';
 import { resolveDataDir, sweepTempFiles } from './services/json-store.ts';
@@ -25,6 +26,7 @@ const shutdown = createShutdown({
     stopBatteryChargeController();
     stopBalanceTuner();
     stopPredictionAutoSelect();
+    stopPlanAlarm();
   },
   restorePv: (restoreTimeoutMs) => stopPvCurtailment({ restoreTimeoutMs }),
   closeMqtt: (timeoutMs) => shutdownVictronClient({ timeoutMs }),
@@ -39,6 +41,10 @@ const server = app.listen(port, host, () => {
 
   // Temp files left by a write that a hard kill interrupted (non-blocking).
   void sweepTempFiles(resolveDataDir());
+
+  // On its own, so that it also warns when the settings below cannot be read and
+  // planning never starts. It reads the settings itself, at every check.
+  startPlanAlarm();
 
   // Start timers (non-blocking)
   loadSettings()

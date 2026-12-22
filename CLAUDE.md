@@ -46,6 +46,7 @@ The system has three layers. Server/core code is TypeScript ESM executed directl
   - `prediction-forecast-runner.ts` / `prediction-adjustment-store.ts` — Prediction orchestration, forecast persistence policy, and manual adjustment CRUD.
   - `mqtt-service.ts` — Writes Dynamic ESS schedule via MQTT, including Mode 4 management and `Soc`/`TargetSoc` compatibility.
   - `ha-ev-service.ts` / `ha-price-service.ts` — Home Assistant EV schedule and price sensor readers.
+  - `plan-status.ts` / `plan-alarm.ts` — One persisted record of the last delivered plan, schedule write, schedule end and last error (`GET /status`), and the alarm that watches it on its own timer: a Home Assistant notification (and optional phone message, `planAlarmNotifyService`) after 30 min without a plan or with less than 6 h of schedule left. `/health` does not depend on it.
   - `auto-calculate.ts`, `plan-history-store.ts`, `soc-tracker.ts`, `plan-accuracy-service.ts`, `efficiency-calibrator.ts` — Auto-calculate and adaptive-learning support.
 - **Defaults** (`api/defaults/`): `default-settings.json` and `default-data.json` used when no persisted files exist.
 
