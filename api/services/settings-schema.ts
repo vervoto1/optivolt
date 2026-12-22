@@ -130,6 +130,8 @@ export const EXTENDED_HORIZON_LIMITS = {
   refreshMinutes: { min: 30, max: 600 },
 } as const;
 const EXTENDED_HORIZON_MODES = ['off', 'collect', 'on'] as const;
+/** A notify service, with or without the `notify.` in front. */
+const NOTIFY_SERVICE = /^(?:notify\.)?([a-z0-9_]+)$/;
 const HA_WS_URL = /^wss?:\/\/[^/]+(?::\d+)?\/api\/websocket\/?$/i;
 const MAX_SAFE_SHORE_A = 25;
 
@@ -372,6 +374,9 @@ export function normalizeSettings(settings: Settings, options: NormalizeSettings
   if (normalized.autoCalculate) {
     normalized.autoCalculate = normalizeAutoCalculate(normalized.autoCalculate);
   }
+  if (normalized.planAlarmNotifyService !== undefined) {
+    normalized.planAlarmNotifyService = parseNotifyService(normalized.planAlarmNotifyService) ?? '';
+  }
   if (normalized.haPriceConfig) {
     normalized.haPriceConfig = normalizeHaPriceConfig(normalized.haPriceConfig);
   }
@@ -517,6 +522,19 @@ function normalizeAutoCalculate(autoCalculate: AutoCalculateConfig): AutoCalcula
     updateData: expectBoolean(autoCalculate.updateData, 'autoCalculate.updateData'),
     writeToVictron: expectBoolean(autoCalculate.writeToVictron, 'autoCalculate.writeToVictron'),
   };
+}
+
+/**
+ * The full service name (`notify.mobile_app_phone`), '' when empty, or null when
+ * it cannot be one. `notify.send_message` exists in Home Assistant but needs an
+ * entity as well, so every message sent with only its name would be refused.
+ */
+function parseNotifyService(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  if (name === '') return '';
+  const service = NOTIFY_SERVICE.exec(name)?.[1];
+  return service === undefined || service === 'send_message' ? null : `notify.${service}`;
 }
 
 function normalizeHaPriceConfig(haPriceConfig: HaPriceConfig): HaPriceConfig {
@@ -1051,6 +1069,13 @@ export function validateSettingsPatch(patch: Record<string, unknown>): void {
   const { min, max } = REBALANCE_HOLD_HOURS_LIMITS;
   if (typeof holdHours === 'number' && Number.isFinite(holdHours) && (holdHours < min || holdHours > max)) {
     throw new HttpError(400, `rebalanceHoldHours must be a number between ${min} and ${max}`);
+  }
+
+  // Refused here, but emptied by normalizeSettings when it is already on disk: a
+  // bad name must not stop the settings from loading.
+  if (has('planAlarmNotifyService') && parseNotifyService(patch.planAlarmNotifyService) === null) {
+    throw new HttpError(400, 'planAlarmNotifyService must be empty or a notify service such as notify.mobile_app_phone '
+      + '(small letters, digits and _; not notify.send_message)');
   }
 
   if (has('exportTariff')) validateExportTariffPatch(patch.exportTariff);

@@ -1293,3 +1293,27 @@ describe('extendedHorizon', () => {
     });
   });
 });
+
+describe('planAlarmNotifyService', () => {
+  const save = (value) => {
+    validateSettingsPatch({ planAlarmNotifyService: value });
+    return normalizeSettings({ ...validSettings(), planAlarmNotifyService: value }).planAlarmNotifyService;
+  };
+
+  it.each([
+    ['', ''], ['   ', ''],
+    ['notify.mobile_app_phone', 'notify.mobile_app_phone'],
+    ['  notify.notify ', 'notify.notify'],
+    ['mobile_app_phone_2', 'notify.mobile_app_phone_2'],
+  ])('stores %j as %j', (typed, stored) => {
+    expect(save(typed)).toBe(stored);
+  });
+
+  it.each([
+    'notify.', 'notify.Mobile_App', 'notify.my phone', 'notify.a.b', 'light.turn_on', 'notify/../../config', 'notify.send_message',
+    'https://ntfy.example/topic', 42, null, ['notify.x'],
+  ])('refuses %j on save, naming the field, but only empties it on load', (bad) => {
+    expect(() => save(bad)).toThrow(expect.objectContaining({ statusCode: 400, message: expect.stringMatching(/^planAlarmNotifyService must be empty or a notify service/) }));
+    expect(normalizeSettings({ ...validSettings(), planAlarmNotifyService: bad }).planAlarmNotifyService).toBe('');
+  });
+});

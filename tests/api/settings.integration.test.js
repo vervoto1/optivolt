@@ -38,6 +38,18 @@ describe('Settings route integration', () => {
     await fs.writeFile(path.join(tempDir, 'settings.json'), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
   }
 
+  it('POST /settings stores a valid alarm notify service and refuses a bad one without touching the file', async () => {
+    expect((await get(settingsRouter, '/')).body.planAlarmNotifyService).toBe('');
+    const saved = await post(settingsRouter, '/', { planAlarmNotifyService: 'mobile_app_phone' });
+    expect(saved.status).toBe(200);
+    expect(saved.body.settings.planAlarmNotifyService).toBe('notify.mobile_app_phone');
+
+    const refused = await post(settingsRouter, '/', { planAlarmNotifyService: 'light.turn_on' });
+    expect(refused.status).toBe(400);
+    expect(refused.body.message ?? refused.body.error).toContain('planAlarmNotifyService must be empty or a notify service');
+    expect((await get(settingsRouter, '/')).body.planAlarmNotifyService).toBe('notify.mobile_app_phone');
+  });
+
   it('GET /settings redacts haToken from persisted settings', async () => {
     await writeSettings({
       haUrl: 'ws://homeassistant.local:8123/api/websocket',
