@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.7.90 - 2026-12-22
+
+**After the update**
+
+- **You only use the OptiVolt panel in the Home Assistant sidebar:** nothing to do. No setting has to change, and planning, the schedule writes and the controllers go on as before.
+- **Something uses port 3070 or 3000 directly** (a `rest_command`, a REST sensor, a script, a browser): it gets a `401` until you set the new add-on option `api_token`, restart the add-on and send the token with every call. If you never changed the add-on's Network section, port 3070 also closes. Point Home Assistant's own calls at `http://601a68d0-optivolt:3000` instead, which needs no open port, or enter 3070 in the Network section to open it again.
+- **You switched the car's "ready by" to "Today" as a workaround:** you can leave it.
+- **The shore optimizer is on:** its `maxShoreA` is now the grid limit of the house. Set a lower limit there, not on the GX.
+
+**Access**
+
+- **Direct access to the API and the web page now needs a token.** Until now any device that could reach port 3070 could change settings and control the battery, the EV charger and Home Assistant entities. The panel in the sidebar (ingress) works as before.
+  - Set the optional add-on option `api_token` to a long random value and send `Authorization: Bearer <token>`. Without it the `401` says where to set it. The README examples now send the header from `secrets.yaml` and use the add-on network address.
+  - A browser on the port shows a login box: any user name, the token as the password. Changes that a page on another site tries to make with that stored login are refused with a `403`.
+  - The check runs before the body is parsed, looks only at the socket address and never at `X-Forwarded-For`, and compares in constant time. Without a token only `GET /health` from inside the container is served (the image's health check).
+  - Outside Home Assistant the server stays open without a token, as before, and says so once at startup. Set `API_TOKEN` to require one, or `HOST=127.0.0.1` to serve only this machine.
+- **No port is mapped by default any more** (`3000/tcp` was 3070). A port saved in the add-on's Network section stays as it was; clear the field there to close it.
+- **The add-on runs Node.js 26.15.1** (`NODE_IMAGE=node:26.15.1-alpine3.24`), up from 26.13.1. It fixes CVE-2026-143945, memory corruption in `JSON.parse`. That applies here: the same parser reads requests to the port and the answers of Home Assistant, VRM, the forecasters and the GX.
+- **`scripts/prod-solver-gate.sh` reads the add-on's token from `OPTIVOLT_API_TOKEN`** and keeps it out of the process list and the output.
+
+**Battery and grid**
+
+- **The grid input limit is always given back.** During a sunny grid-charge slot the shore optimizer lowers the limit of every inverter to make room for PV, and until now nothing raised it again, so the next night charged at a fraction of the plan (in simulation 21 of 46 kWh after a spring day). It now goes straight back to `maxShoreA` outside a grid-charge slot, when the solar charger is off, and while PV curtailment holds the panels off; when the optimizer is switched off or set to dry run; and when the add-on stops. A limit left low by a crash or power cut is released by the first ticks after the next start, also when the GX comes up later than the add-on.
+  - After a step down it waits 60 s before it steps up again: about 90 % fewer writes to the inverters. An optimizer that is off never writes. `GET /shore-optimizer/status` has a new `releasing` field.
+- **The charge limiter keeps lowering until the register follows.** Home Assistant answers "OK" and does nothing while the register entity is unavailable (a GX restart), so an emergency 0 A could be lost for good. Reductions are now sent on every tick while the register reads above the target, and a negative register counts as "no limit".
+- **The charge limiter raises the current only with a valid voltage from every pack.** A missing pack that was last seen at or above the restore voltage, or never, holds the limit and is named in the status; one that was last low does not, so a renamed sensor cannot hold the limit down for good. A reading of 0 V or another impossible value counts as missing.
+- **Impossible limits are refused on save.** Limiter voltages outside 2.5–3.65 V or not in the order restore < reduce < emergency, and shore limits outside 0–25 A or with the minimum not below the maximum, now get a `400` that names the field. Before, typing 35 for 3.5 moved the emergency stop to 4.5 V. Stored files still load; a stored limiter voltage above 3.65 V is brought back to 3.65 V.
+- **A settings save that was refused or failed is shown on every tab**, in a red bar with the server's message, until everything is saved. That includes the Adaptive Learning and Strategy Selection cards, where a failed save used to look saved.
+
+**Car**
+
+- **The "ready by" deadline no longer moves a day at midnight.** "Tomorrow 09:00" was worked out again for every plan, so at 00:00 it jumped to 09:00 a day later and charging moved to the next cheap afternoon. In the simulation with real settings the car was not ready on 20 of 21 nights from March to October. "Ready by" is now a standing daily time: the deadline is the next time that clock time comes round, it stays put at midnight, and it moves to the next day only once it has passed. It follows the server's wall clock, also across both clock changes.
+  - "Tomorrow" counts from the moment you saved it. "Tomorrow 09:00" saved at 07:00 skips the 09:00 two hours later. From the next day on, "Today" and "Tomorrow" mean the same.
+  - "Today 09:00" saved in the evening now means tomorrow morning. It used to mean "no deadline" until midnight, which with the multi-day horizon let the charge wait for forecast days.
+  - The server stores the moment as `evDepartureSetAtMs` when the time or the day changes; a value sent by a client is ignored. After the update there is none yet, and the deadline is simply the next time it is that late, for both settings.
+  - While the prices up to the deadline are not published yet, the charge waits for them, or for the forecast days when the multi-day horizon is on. "Tomorrow" always did this; "Today" now does too, where it used to charge before midnight. If the prices stay away, the new alarm says so.
+- **A charge that is still running at the deadline is finished first.** If the car is below its target when "ready by" passes, it keeps charging without a pause until it reaches the target, for up to an hour and whatever the price (a price limit still applies). Then the next deadline is planned. Otherwise the new deadline would have stopped a charge that was minutes short and restarted it the next night.
+- **The plan, the live decision and the page use the same deadline.** The page used to work it out itself; it now draws the one the server made the plan for (`evReadyBy` in `POST /calculate` and `GET /calculate/last`). `readyBy` in `GET /ev/status` and `GET /ev/current` is now always the next deadline, never one that has already passed.
+- **A "ready by" time that is not on a slot boundary (09:10) keeps its last minutes.** Less than one slot before the deadline, the plan used to read it as "no deadline" and could drop the charge.
+
+**Alarm**
+
+- **OptiVolt tells you when planning stops.** Until now a failed plan only wrote a log line, while the inverter ran out of schedule and the car was no longer controlled. OptiVolt now puts a notification in Home Assistant when no plan has reached the inverter for 30 minutes, or when the inverter has less than 6 hours of schedule left. It says what stopped, since when, the last error in plain words and until when the inverter has a schedule.
+  - There is one notification per incident, and it goes away by itself when planning works again. If Home Assistant can't be reached, OptiVolt keeps trying.
+  - It only watches while Auto-Calculate is on with Write to Victron, and stays quiet for the first 15 minutes after the add-on was off for more than 10. A quicker restart, such as an update, does not reset the 30 minutes and raises no alarm by itself.
+  - On a normal day it is silent: the written schedule is still 7 hours long when tomorrow's prices arrive as late as 17:00. Without them the alarm comes just after 18:00.
+  - With an interval above 14 minutes the 30 minutes become two intervals plus 2 minutes (32 minutes at the default of 15).
+- **Optional phone message.** New setting **Settings → Auto-Calculate → Alarm on your phone** (`planAlarmNotifyService`, empty by default), for example `notify.mobile_app_phone`. One message at the start of an incident and one when it is over. A name that can't be a notify service is refused on save.
+- **`GET /status`** returns the last plan that reached the inverter, the last schedule write, the end of that schedule, the last error and the alarm. Like the rest of the API it needs the token outside the panel. The record is kept in `plan-status.json`. `/health` is unchanged.
+
 ## 0.7.89 - 2026-12-08
 
 - **Dev dependencies:** nodemon now gets minimatch 11.0.10 through an `overrides` entry (`"minimatch": "^11.0.8"`), replacing the 10.x copy it pulled in. This closes the remaining minimatch advisories, [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) and [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), so `npm audit` reports 0 vulnerabilities. nodemon only uses `minimatch()` itself, which is unchanged in 11, and it's a dev tool, so the add-on image is unaffected.

@@ -137,7 +137,7 @@ While Auto-Calculate is on with **Write to Victron**, OptiVolt puts a notificati
 - no plan has reached the inverter for 30 minutes (with an interval above 14 minutes: two intervals plus 2 minutes), or
 - the inverter has less than 6 hours of schedule left, usually because tomorrow's prices have not arrived. The schedule then ends at midnight, so this alarm comes just after 18:00.
 
-The notification says what stopped, since when, the last error and until when the inverter has a schedule. There is one per incident; it goes away by itself when planning works again. No alarm is raised in the first 15 minutes after a start (with an interval above 10 minutes: one interval plus 5 minutes), and none while Auto-Calculate or Write to Victron is off.
+The notification says what stopped, since when, the last error and until when the inverter has a schedule. There is one per incident; it goes away by itself when planning works again. When the add-on was off for more than 10 minutes, no alarm is raised in the first 15 minutes after the start (with an interval above 10 minutes: one interval plus 5 minutes), and none while Auto-Calculate or Write to Victron is off.
 
 For a message on your phone as well, enter a notify service such as `notify.mobile_app_phone` in **Settings → Auto-Calculate → Alarm on your phone**. It is sent once when the alarm starts and once when it is over. Home Assistant forgets its notifications when it restarts, so during an incident the phone message is the one that lasts.
 
