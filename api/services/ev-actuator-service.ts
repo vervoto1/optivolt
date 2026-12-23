@@ -73,6 +73,8 @@ interface OpenCommand {
 // In-memory single-owner state. lastCommand === null means "not yet boot-seeded".
 let lastCommand: { on: boolean; amps: number | null } | null = null;
 let openCommand: OpenCommand | null = null;
+// A command can take a minute, and POST /ev/override runs a tick of its own meanwhile.
+let isSending = false;
 let contentionCount = 0;
 let errorCount = 0;
 let lastReplanAtMs = 0;
@@ -122,16 +124,12 @@ function interpretSwitch(state: string | undefined): boolean {
 
 /** What the switch shows; null for a state that says nothing about the charger. */
 function shownState(state: string | undefined): boolean | null {
-  return ['', 'unknown', 'unavailable'].includes((state ?? '').trim().toLowerCase()) ? null : interpretSwitch(state);
+  return ['unknown', 'unavailable'].includes((state ?? '').trim().toLowerCase()) ? null : interpretSwitch(state);
 }
 
 /** 1, 2, 4 and then 5 minutes, each half a minute short so that the tick it falls on is not missed. */
 function repeatAfterMs(sent: number): number {
   return Math.min(2 ** (sent - 1), 5) * 60_000 - 30_000;
-}
-
-function isWaiting(value: boolean | number, nowMs: number): boolean {
-  return openCommand !== null && openCommand.value === value && nowMs < openCommand.nextSendAtMs;
 }
 
 function commandName(value: boolean | number): string {
@@ -144,6 +142,7 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
   const call = typeof value === 'number'
     ? { domain: 'number', service: 'set_value', target: { entity_id: settings.evChargerCurrentEntity }, data: { value } }
     : { domain: 'switch', service: value ? 'turn_on' : 'turn_off', target: { entity_id: settings.evChargerSwitchEntity } };
+  isSending = true;
   try {
     await callHaService({ haUrl: settings.haUrl, haToken: settings.haToken, ...call, timeoutMs: COMMAND_TIMEOUT_MS });
   } catch (err) {
@@ -155,6 +154,8 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
     };
     console.warn(`[ev-actuator] ${commandName(value)} failed (${sent}x), outcome unknown: ${msg(err)}`);
     throw err;
+  } finally {
+    isSending = false;
   }
   openCommand = null;
   // A switch command leaves the current to be set again.
@@ -244,7 +245,7 @@ async function failSafe(settings: Settings, reason: string, err: unknown, nowMs:
       && settings.evChargerSwitchEntity
       && lastCommand != null
       && lastCommand.on === true
-      && !isWaiting(false, nowMs)) {
+      && !(openCommand?.value === false && nowMs < openCommand.nextSendAtMs)) {
     try {
       await sendCommand(settings, false, null, nowMs);
       return record({ status: 'error', reason: `${reason} → fail-safe stop`, error: msg(err), wrote: true, timestampMs: nowMs });
@@ -335,10 +336,16 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   }
 
   const seen = { mode: decision.mode, observed: { on: observedOn }, desired, timestampMs: nowMs };
-  const waiting = (open: OpenCommand) => record({
-    ...seen, status: 'error', error: open.error,
-    reason: `${commandName(open.value)} failed ${open.sent}x → next try in ${Math.ceil((open.nextSendAtMs - nowMs) / 60_000)} min`,
-  });
+  /** Why a command cannot go out on this tick; null when it can. */
+  const heldBack = (value: boolean | number): ActuationRecord | null => {
+    if (isSending) return record({ ...seen, status: 'ok', reason: 'another command is still on its way' });
+    const open = openCommand;
+    if (open?.value !== value || nowMs >= open.nextSendAtMs) return null;
+    return record({
+      ...seen, status: 'error', error: open.error,
+      reason: `${commandName(value)} failed ${open.sent}x → next try in ${Math.ceil((open.nextSendAtMs - nowMs) / 60_000)} min`,
+    });
+  };
 
   // Idempotent write: only when the desired state differs from the last command.
   // sendCommand commits lastCommand PER LEG: if the on/off write succeeds but the
@@ -346,12 +353,14 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   let wrote = false;
   try {
     if (desired.on !== lastCommand.on) {
-      if (isWaiting(desired.on, nowMs)) return waiting(openCommand!);
+      const held = heldBack(desired.on);
+      if (held) return held;
       await sendCommand(settings, desired.on, shownOn, nowMs);
       wrote = true;
     }
     if (settings.evChargerCurrentEntity && desired.on && desired.amps != null && desired.amps !== lastCommand.amps) {
-      if (isWaiting(desired.amps, nowMs)) return waiting(openCommand!);
+      const held = heldBack(desired.amps);
+      if (held) return held;
       await sendCommand(settings, desired.amps, shownOn, nowMs);
       wrote = true;
     }

@@ -511,9 +511,12 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     // The car is back: at most five minutes later it is told to start, and all is as usual.
     failing.clear();
     const back = (t - NOW) / MIN;
-    await ticks(6);
+    while (sent('set_value').length === 0) await tick();
     expect(sent('turn_on').at(-1)).toBeLessThanOrEqual(back + 5);
-    expect(sent('set_value')).toEqual([sent('turn_on').at(-1)]);
+    const n = log.length;
+    shown = 'on';
+    await ticks(30);
+    expect(log.length).toBe(n);
   });
 
   it('says what it waits for between two tries', async () => {
@@ -542,14 +545,14 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     shown = 'on';
     failing.add('turn_off');
     wants(false);
-    await ticks(6);
+    await ticks(4);
     expect(sent('turn_off')).toEqual([2, 3, 5]); // the next one is due at minute 9
     wants(true);
     await tick();  // still on: nothing to do
     failing.clear();
     wants(false);
     await tick();
-    expect(sent('turn_off')).toEqual([2, 3, 5, 9]);
+    expect(sent('turn_off')).toEqual([2, 3, 5, 7]);
     expect(sent('turn_on')).toEqual([1]);
   });
 
@@ -612,6 +615,18 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     expect(log).toEqual([[1, 'turn_on'], [2, 'turn_on'], [2, 'set_value']]);
   });
 
+  it('but once it has shown off, on is news', async () => {
+    shown = 'on';
+    failing.add('turn_on');
+    wants(true);
+    await tick();
+    shown = 'off';
+    await tick();
+    shown = 'on';
+    await ticks(5);
+    expect(log).toEqual([[1, 'turn_on'], [2, 'turn_on'], [3, 'set_value']]);
+  });
+
   it('until Home Assistant has had time to ask the car: then it was charging already', async () => {
     shown = 'on';
     failing.add('turn_on'); // "is_charging"
@@ -645,19 +660,39 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     expect(log).toEqual([[1, 'turn_on'], [2, 'set_value']]);
   });
 
-  it('a current that keeps failing is repeated with the same growing wait; another current goes out at once', async () => {
+  it('a current that keeps failing is repeated with the same growing wait', async () => {
     failing.add('set_value');
     wants(true);
     await tick();
     shown = 'on';
-    await ticks(6);
-    expect(log.map(([minute, s]) => `${minute} ${s}`)).toEqual(['1 turn_on', '1 set_value', '2 set_value', '4 set_value']);
+    await ticks(12);
+    expect(log.map(([minute, s]) => `${minute} ${s}`))
+      .toEqual(['1 turn_on', '1 set_value', '2 set_value', '4 set_value', '8 set_value', '13 set_value']);
+  });
+
+  it('another current does not wait for that, and starts with a short wait of its own; nor does a stop', async () => {
+    failing.add('set_value');
+    wants(true);
+    await tick();
+    shown = 'on';
+    await ticks(4); // the next repeat is due at minute 8
     wants(true, 10);
-    expect((await tick()).error).toMatch(/500/);
-    expect(sent('set_value')).toEqual([1, 2, 4, 8]);
+    await ticks(2);
+    expect(callHaService.mock.calls.filter(([c]) => c.data).map(([c]) => c.data.value)).toEqual([16, 16, 16, 10, 10]);
+    expect(sent('set_value')).toEqual([1, 2, 4, 6, 7]); // the next one is due at minute 9
     wants(false);
     await tick();
-    expect(sent('turn_off')).toEqual([9]);
+    expect(sent('turn_off')).toEqual([8]);
+  });
+
+  it('a settings save starts afresh, without the wait of a command from before', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await ticks(5); // the next repeat is due at minute 8
+    resetEvActuatorState();
+    expect((await tick()).status).toBe('seeded');
+    await ticks(2);
+    expect(sent('turn_on')).toEqual([1, 2, 4, 7, 8]);
   });
 
   it('a settings save during a start does not lose what was commanded', async () => {
@@ -669,6 +704,24 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     resetEvActuatorState(); // what a save does to the loop
     answer();
     expect(await running).toMatchObject({ status: 'ok', commanded: { on: true, amps: 16 } });
+  });
+
+  it('a tick during a slow start, as from the Charge and Stop buttons, sends nothing on top of it', async () => {
+    let answer;
+    callHaService.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    wants(true);
+    const running = runActuatorTick(t);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    callHaService.mockClear();
+    expect(await tick()).toMatchObject({ status: 'ok', wrote: false, reason: 'another command is still on its way' });
+    expect(callHaService).not.toHaveBeenCalled();
+    answer();
+    expect(await running).toMatchObject({ status: 'ok', commanded: { on: true, amps: 16 } });
+    // Stop was pressed meanwhile: the next tick sends it.
+    shown = 'on';
+    wants(false);
+    await tick();
+    expect(log.at(-1)[1]).toBe('turn_off');
   });
 
   it("the stop of evFailSafeMode 'stop' is repeated with the same growing wait", async () => {
