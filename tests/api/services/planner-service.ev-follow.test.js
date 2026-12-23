@@ -420,6 +420,23 @@ describe('the car\'s level in a plan that follows the last one', () => {
     }
   });
 
+  it('is the one that was read when the car takes more than the grid connection', async () => {
+    // The battery has to help then: another whole quarter makes the solver ten times slower, or does not fit.
+    const { getSolverInputs } = await import('../../../api/services/config-builder.ts');
+    vi.setSystemTime(at(1, 0));
+    Object.assign(house, { soc: '60', readAt: at(1, 0) });
+    const levelWith = async (maxGridImport_W) => {
+      settings.maxGridImport_W = maxGridImport_W;
+      const { cfg, evDeadlineMs, evReadAtMs } = await getSolverInputs();
+      const rows = [{ timestampMs: at(1, 0), ev_charge: 11040, ev_soc_percent: 60 + PER_SLOT, ev_plan_mode: 'planned' }];
+      const next = await getSolverInputs({ lastPlan: { cfg, rows, computedAtMs: at(1, 0), evDeadlineMs, evReadAtMs, settings: structuredClone(settings) } });
+      expect(next.cfg.ev.evSlotBegun).toBe(true);
+      return next.cfg.ev.evInitialSoc_percent;
+    };
+    expect(await levelWith(11000)).toBe(60);
+    expect(await levelWith(11040)).toBeCloseTo(80 - 6 * PER_SLOT, 6);
+  });
+
   it('still says so when the charge does not fit', async () => {
     prices = () => 30;
     await plan(at(7, 0), Math.round(80 - 9 * PER_SLOT));

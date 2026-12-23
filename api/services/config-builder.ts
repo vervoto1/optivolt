@@ -120,7 +120,9 @@ function planToFollow(
  *
  * It never counts on more quarters than are left before the deadline. A charge
  * that needs them all fits, also when the level, a whole percent, reads just too
- * low for that; one that falls short by more starts from the level itself.
+ * low for that; one that falls short by more starts from the level itself. So does
+ * a car that takes more than the grid connection: the home battery has to supply the
+ * rest, so another whole quarter may not fit, and it makes the solver ten times slower.
  */
 function evSocAtSlotStart(plan: LastEvPlan, reading_percent: number, readAtMs: number, startMs: number, nowMs: number, isCharging: boolean): number {
   const at = Math.max(nowMs - EV_SOC_MAX_AGE_MS, Number.isFinite(readAtMs) ? Math.min(readAtMs, nowMs) : nowMs);
@@ -128,9 +130,9 @@ function evSocAtSlotStart(plan: LastEvPlan, reading_percent: number, readAtMs: n
   // A charge that runs up to the deadline has no quarter left to catch up in.
   const lastRow = plan.evDeadlineMs != null && plan.rows.find(row => row.ev_target_met != null);
   const isUpToDeadline = lastRow && chargesEvAt(plan, lastRow.timestampMs);
-  if (!isCharging && !isUpToDeadline) return soc_percent;
-
   const ev = plan.cfg.ev!;
+  if ((!isCharging && !isUpToDeadline) || ev.evMaxChargePower_W > plan.settings.maxGridImport_W) return soc_percent;
+
   let needed_percent = Math.max(0, ev.evTargetSoc_percent - soc_percent);
   if (isCharging) needed_percent += EV_SOC_ROUNDING_PERCENT;
   if (isUpToDeadline) needed_percent *= 1 + EV_SLOWER_THAN_PLANNED;
