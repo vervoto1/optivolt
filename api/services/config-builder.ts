@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { HttpError } from '../http-errors.ts';
 import { loadSettings } from './settings-store.ts';
 import { updateData } from './data-store.ts';
@@ -10,6 +11,7 @@ import { resolveEvMode } from './ev-mode.ts';
 import { overdueEvDeadlineMs, resolveEvDeadlineMs, type EvDeadlinePlan } from './ev-departure.ts';
 import { fetchEvTargetSoc } from './ev-target-soc.ts';
 import { evChargeWattsPerAmp } from '../../lib/build-lp.ts';
+import { chargesEvAt, plannedEvSoc, type FollowedPlan } from '../../lib/ev-follow-plan.ts';
 import { resolveExportPrices, terminalTailMinPrice, type ExportPriceRegime } from '../../lib/export-tariff.ts';
 import { priceForecastSlots, type ExportRelation, type FitRejectionReason, type ImportFit, type ImportResolution, type StoredFitRejectionReason } from '../../lib/forecast-pricing.ts';
 import { getPriceForecastStatus, publishedImportEndMs } from './price-forecast-service.ts';
@@ -47,7 +49,10 @@ export const DEFAULT_EV_DEFER_MIN_SOC_PERCENT = 20;
  */
 export interface EvLiveState {
   pluggedIn: boolean;
+  /** The level the plan starts from. */
   soc_percent: number;
+  /** The level as read, when the plan starts from another one (evSocAtSlotStart). */
+  readSoc_percent?: number;
   targetSoc_percent?: number;
   /**
    * The "ready by" deadline this plan is made for (null: none), resolved at the
@@ -57,6 +62,86 @@ export interface EvLiveState {
   deadlineMs?: number | null;
   /** The charge for a deadline that has just passed is still running: finish it first, as soon as possible. */
   finishCharge?: boolean;
+  /** The car was already charging as planned in the running quarter: it charges on until the quarter ends. */
+  slotBegun?: boolean;
+}
+
+/** The car's level is read from it at most this often, so a reading can be this old. */
+const EV_SOC_MAX_AGE_MS = 10 * 60_000;
+/** The level is a whole percent, so the car can hold this much less than it says. */
+const EV_SOC_ROUNDING_PERCENT = 0.5;
+/** A real charge is up to this much slower than planned: a lower mains voltage, a start that takes a minute. */
+const EV_SLOWER_THAN_PLANNED = 0.05;
+
+/**
+ * How long a car that can't be read is still taken to be there and to charge as
+ * planned. It must outlast the gap between Home Assistant restarting in the
+ * evening, with the car asleep, and the cheap quarters of that night: starting
+ * the charge is what wakes the car, and then it can be read again. A car that
+ * has left in the meantime costs a cent or so per night.
+ */
+const EV_UNREAD_MAX_MS = 12 * 60 * 60_000;
+
+/** The last plan with what it was made for, to tell whether a new one may follow it. */
+export interface LastEvPlan extends EvDeadlinePlan, FollowedPlan {
+  computedAtMs: number;
+  /** When both the level and the plug were last really read. */
+  evReadAtMs?: number;
+  settings: Settings;
+}
+
+/**
+ * The last plan, when a new one may follow its quarters for the car: it planned
+ * the car, for this target and this "ready by" time (it wasn't finishing the
+ * charge for the one before), with these settings, and it is not too old for the
+ * charger to act on. Null otherwise: then the car is planned from scratch.
+ */
+function planToFollow(
+  lastPlan: LastEvPlan | undefined, settings: Settings, targetSoc_percent: number, deadlineMs: number | null, nowMs: number,
+): LastEvPlan | null {
+  if (!lastPlan?.cfg.ev || nowMs - lastPlan.computedAtMs > (settings.evMaxPlanAgeSeconds ?? 1800) * 1000) return null;
+  // The plan's target went through Wh and back: 56 is 56.00000000000001 there.
+  const sameCharge = Math.abs(lastPlan.cfg.ev.evTargetSoc_percent - targetSoc_percent) < 1e-6
+    && lastPlan.evDeadlineMs === deadlineMs && lastPlan.evOverdueDeadlineMs === undefined;
+  return sameCharge && isDeepStrictEqual(lastPlan.settings, settings) ? lastPlan : null;
+}
+
+/**
+ * The level the car had at `startMs`, the start of the running quarter, where
+ * the plan starts too. The reading was taken at `readAtMs`; what the plan
+ * charges between the two is added or taken off. With the level of now, the
+ * plan would count what the running quarter has already charged twice.
+ *
+ * While the car charges, or when its charge runs up to the deadline, the plan
+ * counts on a little more than that level asks for, in whole quarters: the car
+ * stops by itself at the target, but a charge that falls just short needs another
+ * start. A quarter that is only partly needed can also make the solver a hundred
+ * times slower.
+ *
+ * It never counts on more quarters than are left before the deadline. A charge
+ * that needs them all fits, also when the level, a whole percent, reads just too
+ * low for that; one that falls short by more starts from the level itself. So does
+ * a car that takes more than the grid connection: the home battery has to supply the
+ * rest, so another whole quarter may not fit, and it makes the solver ten times slower.
+ */
+function evSocAtSlotStart(plan: LastEvPlan, reading_percent: number, readAtMs: number, startMs: number, nowMs: number, isCharging: boolean): number {
+  const at = Math.max(nowMs - EV_SOC_MAX_AGE_MS, Number.isFinite(readAtMs) ? Math.min(readAtMs, nowMs) : nowMs);
+  const soc_percent = reading_percent + plannedEvSoc(plan, startMs) - plannedEvSoc(plan, at);
+  // A charge that runs up to the deadline has no quarter left to catch up in.
+  const lastRow = plan.evDeadlineMs != null && plan.rows.find(row => row.ev_target_met != null);
+  const isUpToDeadline = lastRow && chargesEvAt(plan, lastRow.timestampMs);
+  const ev = plan.cfg.ev!;
+  if ((!isCharging && !isUpToDeadline) || ev.evMaxChargePower_W > plan.settings.maxGridImport_W) return soc_percent;
+
+  let needed_percent = Math.max(0, ev.evTargetSoc_percent - soc_percent);
+  if (isCharging) needed_percent += EV_SOC_ROUNDING_PERCENT;
+  if (isUpToDeadline) needed_percent *= 1 + EV_SLOWER_THAN_PLANNED;
+  const perSlot_percent = ev.evMaxChargePower_W * plan.cfg.stepSize_m / 60 * ev.evChargeEfficiency_percent / ev.evBatteryCapacity_Wh;
+  // No limit without a deadline, or (an absolute one from an older version) with one that has passed.
+  const slotsLeft = departureTimeToSlot(plan.evDeadlineMs ?? 0, startMs, plan.cfg.stepSize_m) || Infinity;
+  const slots = Math.min(slotsLeft, Math.ceil(needed_percent / perSlot_percent - 1e-6));
+  const counted_percent = ev.evTargetSoc_percent - slots * perSlot_percent;
+  return Math.max(0, counted_percent - soc_percent <= EV_SOC_ROUNDING_PERCENT ? counted_percent : soc_percent);
 }
 
 /**
@@ -447,6 +532,7 @@ export function buildSolverConfigFromSettings(
         evChargeEfficiency_percent: settings.evChargeEfficiency_percent,
         evChargePhases: phases,
       };
+      if (evState.slotBegun) ev.evSlotBegun = true;
 
       if (startSlot > 0) ev.evStartSlot = startSlot;
 
@@ -497,6 +583,13 @@ export function buildSolverConfigFromSettings(
         if (deferMin_percent > 0 && deferMin_percent < targetSoc_percent) {
           ev.evMinSocFloor_percent = Math.max(ev.evMinSocFloor_percent ?? 0, deferMin_percent);
         }
+      }
+
+      // The level as read says whether the minimum is reached, and how much is
+      // missing: counted from a lower level, the minimum, which ignores the
+      // price, would start another quarter.
+      if (ev.evMinSocFloor_percent !== undefined && evState.readSoc_percent !== undefined) {
+        ev.evMinSocFloor_percent += evState.soc_percent - evState.readSoc_percent;
       }
 
       base.ev = ev;
@@ -983,8 +1076,8 @@ export interface SolverInputsOptions {
    * persisted (only the `soc` field) before the config is built.
    */
   readLiveSoc?: (settings: Settings) => Promise<number>;
-  /** The plan now in force: tells whether the car was still charging for a deadline that has passed since. */
-  lastPlan?: EvDeadlinePlan;
+  /** The plan now in force: tells what the car is doing, and whether it was still charging for a deadline that has passed since. */
+  lastPlan?: LastEvPlan;
 }
 
 export interface SolverInputs {
@@ -997,6 +1090,10 @@ export interface SolverInputs {
   evDeadlineMs: number | null;
   /** Set when the plan first finishes the charge for this deadline, which has already passed. */
   evOverdueDeadlineMs?: number;
+  /** The last plan, when this one may follow its quarters for the car. */
+  followedPlan?: LastEvPlan;
+  /** When both the car's level and its plug were last really read. */
+  evReadAtMs?: number;
 }
 
 export async function getSolverInputs(
@@ -1027,20 +1124,32 @@ export async function getSolverInputs(
   });
 
   let evState: EvLiveState | undefined;
+  let followedPlan: LastEvPlan | undefined;
+  let evReadAtMs = lastPlan?.evReadAtMs;
   if (resolveEvMode(settings) === 'native' && settings.evSocSensor && settings.evPlugSensor) {
     try {
+      const isReadLately = evReadAtMs !== undefined && nowMs - evReadAtMs <= EV_UNREAD_MAX_MS;
       // fetchEvTargetSoc never rejects (null when unset/unreadable), so a missing
       // target entity can't take the SoC/plug read down with it.
       const [socEntity, plugEntity, liveTarget] = await Promise.all([
         fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: settings.evSocSensor }),
         fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: settings.evPlugSensor }),
         fetchEvTargetSoc(settings),
-      ]);
-      const soc_percent = parseFloat(socEntity.state);
-      const pluggedIn = plugEntity.state !== 'disconnected'
-        && plugEntity.state !== 'unavailable'
-        && plugEntity.state !== 'unknown'
-        && plugEntity.state !== 'off';
+      ]).catch((err: unknown) => {
+        // Home Assistant is restarting, say. Without a plan to go by there is no car.
+        if (!isReadLately || !planToFollow(lastPlan, settings, settings.evTargetSoc_percent, evDeadlineMs, nowMs)) throw err;
+        console.warn('Could not read EV state from HA, the car is taken to charge as planned:', err instanceof Error ? err.message : String(err));
+        return [{ state: 'unknown', last_updated: '' }, { state: 'unknown' }, null] as const;
+      });
+      const target_percent = liveTarget ?? settings.evTargetSoc_percent;
+      const reading = parseFloat(socEntity.state);
+      const isPlugUnread = plugEntity.state === 'unavailable' || plugEntity.state === 'unknown';
+      const isRead = Number.isFinite(reading) && !isPlugUnread;
+      if (isRead) evReadAtMs = nowMs;
+      const plan = isRead || isReadLately ? planToFollow(lastPlan, settings, target_percent, evDeadlineMs, nowMs) : null;
+      // While the car can't be read it is taken to be plugged in and to charge as planned.
+      const soc_percent = Number.isFinite(reading) || !plan ? reading : plannedEvSoc(plan, nowMs);
+      const pluggedIn = isPlugUnread ? plan !== null : plugEntity.state !== 'disconnected' && plugEntity.state !== 'off';
       if (Number.isFinite(soc_percent)) {
         evState = { pluggedIn, soc_percent, deadlineMs: evDeadlineMs };
         if (liveTarget != null) {
@@ -1053,7 +1162,16 @@ export async function getSolverInputs(
             console.log(`[ev] target SoC ${liveTarget}% read from ${settings.evTargetSocEntity} (overrides the ${settings.evTargetSoc_percent}% setting)`);
           }
         }
-        const target_percent = liveTarget ?? settings.evTargetSoc_percent;
+        if (plan && pluggedIn && soc_percent < target_percent) {
+          followedPlan = plan;
+          const isCharging = chargesEvAt(plan, startMs);
+          // A quarter for the minimum level ends when that is reached, like one at the target does.
+          evState.slotBegun = isCharging && plan.rows.find(row => row.timestampMs === startMs)!.ev_plan_mode !== 'min_soc';
+          evState.readSoc_percent = soc_percent;
+          evState.soc_percent = Number.isFinite(reading)
+            ? evSocAtSlotStart(plan, reading, Date.parse(socEntity.last_updated), startMs, nowMs, isCharging)
+            : plannedEvSoc(plan, startMs);
+        }
         const overdueMs = overdueEvDeadlineMs(lastPlan, settings, nowMs);
         if (overdueMs != null && pluggedIn && soc_percent < target_percent) {
           evOverdueDeadlineMs = overdueMs;
@@ -1072,5 +1190,5 @@ export async function getSolverInputs(
 
   // evState is returned for the EV preview, which plans the car as if plugged
   // in now and needs the live SoC/target that was read here.
-  return { cfg, timing: { startMs, stepMin: settings.stepSize_m }, data, settings, evState, evDeadlineMs, evOverdueDeadlineMs };
+  return { cfg, timing: { startMs, stepMin: settings.stepSize_m }, data, settings, evState, evDeadlineMs, evOverdueDeadlineMs, followedPlan, evReadAtMs };
 }

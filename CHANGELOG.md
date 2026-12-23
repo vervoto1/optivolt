@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.93 - 2026-12-23
+
+**After the update**
+
+- **Nothing to do.** No setting changes.
+- **A car that starts charging by itself when you plug it in is left alone again,** as in 0.7.91. 0.7.92 took such a charge over during the next planned block and stopped it when that block ended. If you don't want the car to charge on plug-in, stop it with a Home Assistant automation or a charging schedule in the car.
+
+**Car**
+
+- **A new plan no longer makes the car stop and start.** The plan is made again every 5 minutes, and it changed its mind about the car each time: it counted what the running quarter of an hour had already charged twice, and it swapped quarters that cost the same. Since 0.7.92 really stops the car, that made 3.1 starts a night in a simulation of 220 nights, 10 at worst. It is now 1.7, for the 1.7 blocks in the plan, 4 at worst, and the car reached its target every night.
+  - A quarter in which the car charges as planned is finished. It still stops, as before, when the target is reached, you press Stop, the car is unplugged, the price is above your limit or EV charging is switched off. A quarter that was only needed for the minimum level ends when that level is reached.
+  - For the quarters after it the car stays with the last plan, unless moving saves more than 3 cents over the whole plan, or the target or the "ready by" time needs it. A quarter more or less goes at the edge of a block.
+  - The plan, the schedule for the inverter and the charger follow the same quarters, so the home battery doesn't discharge into a car that charges on.
+  - A charge that runs right up to the "ready by" time keeps a little in hand, because a real charge is slower than planned.
+  - After a restart, or with another setting, target or "ready by" time, the car is planned from scratch, as before.
+  - Without a car to charge, the plan for the home battery is made exactly as before.
+- **When Home Assistant can't tell the car's level or whether it is plugged in,** a car that was charging as planned goes on. It used to drop out of the plan, stop, and start again minutes later. After 12 hours without a real reading it does drop out of the plan.
+- **A multi-day plan that the solver can't finish in time is made again with the car in the quarters of the last plan.** Until now you then got a plan on published prices only. It could happen on days with much sun or with a small grid connection. One plan never holds up the charge limiter and the other loops longer than before: 45 seconds, or 30 without the multi-day horizon.
+- **A charge that somebody started by hand is no longer stopped when a planned block ends.** If the car was charging already, Home Assistant refused OptiVolt's start, and 0.7.92 then took the "on" of the switch for its own work. A switch that showed "on" before the first try now never proves a start.
+  - In such a block OptiVolt goes on trying to start, at most every 5 minutes once the first tries have failed. `GET /ev/actuation` shows the failed start, and the charge current is not set.
+  - Pressing **Stop** while OptiVolt is trying to start does end the charge, whoever started it.
+  - A charge started in the car's own app can take ten minutes to show in Home Assistant. If a planned block begins in that time, OptiVolt can't tell it from its own start and stops it with the block.
+- **An old "on" of a sleeping car no longer costs a night of charging.** If the switch still showed "on" from an earlier charge and the car couldn't be reached for more than 12 minutes, 0.7.92 believed that its start had worked. It now goes on trying, and the car starts within about 5 minutes after it can be reached again.
+  - The other side of this: if such a start does work but its answer gets lost, OptiVolt doesn't know that the charge is its own. The car then charges on to its own limit.
+- **A car that has left is not told to stop somewhere else because of a start that failed at home.** An unconfirmed start is forgotten as soon as the plug sensor says "not connected". `unknown` or `unavailable` changes nothing.
+- **An unconfirmed stop stays watched.** The charge current is no longer set while an on or off is unconfirmed. Setting it made OptiVolt forget the stop, and the car was then not started again in that block.
+
+**Battery**
+
+- **The settings page says which charge current set by hand is raised again.** With the limiter off or in dry run, that is the level it left, such as 0 A. Another value, such as 30 A, is left alone.
+
 ## 0.7.92 - 2026-12-23
 
 **After the update**

@@ -847,6 +847,15 @@ describe('static wiring', () => {
     expect(predictions).toBeGreaterThan(ess);
   });
 
+  it('says next to the limiter which current set by hand is raised again and which is not', () => {
+    document.body.innerHTML = read('../../app/index.html');
+    const card = document.getElementById('bcc-enabled').closest('section');
+    expect(card.querySelector('h2').textContent).toBe('Charge current (live)');
+    expect(card.querySelector('p').textContent).toMatch(
+      /With the limiter off or in dry-run, the level it left .* is raised again .* also when you set it by hand; another value, such as 30 A, is left alone\./,
+    );
+  });
+
   it('lazy-inits the ESS tab via an activation hook, not during boot()', () => {
     const main = read('../../app/main.js');
     expect(main).toContain('onActivate: () => { void initEssTab(); }');

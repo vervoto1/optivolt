@@ -2373,7 +2373,7 @@
           <div class="mb-4">
             <h2 class="sidebar-label">Charge current (live)</h2>
           </div>
-          <p class="text-xs text-slate-400 dark:text-slate-500 mb-3">Real-time: limits the Victron ESS max charge current from live max cell voltage (hysteresis + emergency stop). Replaces the HA charge-current automation. Leave dry-run on until you disable that automation.</p>
+          <p class="text-xs text-slate-400 dark:text-slate-500 mb-3">Real-time: limits the Victron ESS max charge current from live max cell voltage (hysteresis + emergency stop). Replaces the HA charge-current automation. Leave dry-run on until you disable that automation. With the limiter off or in dry-run, the level it left (such as 0 A) is raised again once every pack is below the restore voltage, also when you set it by hand; another value, such as 30 A, is left alone.</p>
           <div class="space-y-3">
             <label class="toggle">
               <input type="checkbox" id="bcc-enabled" data-settings-input>
