@@ -148,13 +148,22 @@ describe('checkRaise', () => {
     ['somebody set another value', raise(), 100, 't1', null],
     ['somebody set another value after it was lost', raise({ lost: true }), 100, 't1', null],
     ['it changed and came back unseen', raise(), 180, 't1', null],
-    ['it changed and came back unseen, after it stood still at first', raise({ stood: true }), 180, 't1', null],
     ['it has not moved so far', raise(), 180, 't0', raise({ stood: true })],
     ['an outage after it stood still: taken for lost', raise({ stood: true }), null, undefined, raise({ stood: true, lost: true })],
     ['an outage before anybody looked', raise(), null, undefined, raise()],
     ['it is back from an outage after it was lost', raise({ lost: true }), 180, 't1', raise({ stood: true, lost: true })],
     ['Home Assistant does not say when it changed', raise({ changedAt: undefined }), 180, undefined, raise({ changedAt: undefined, stood: true })],
   ])('%s', (_name, open, registerA, changedAt, expected) => {
-    expect(checkRaise(open, registerA, changedAt)).toEqual(expected);
+    expect(checkRaise(open, registerA, changedAt, false)).toEqual(expected);
+  });
+
+  it.each([
+    ['it stood still for more than a minute: lost', raise({ stood: true }), 180, 't0', true, raise({ stood: true, lost: true })],
+    ['only last_changed moved, after it stood still: open', raise({ stood: true }), 180, 't1', false, raise({ stood: true })],
+    ['the same more than a minute after the call: lost', raise({ stood: true }), 180, 't1', true, raise({ stood: true, lost: true })],
+    ['it followed late', raise({ stood: true }), 400, 't1', true, null],
+    ['nobody looked before it moved', raise(), 180, 't1', true, null],
+  ])('%s', (_name, open, registerA, changedAt, isMinuteOver, expected) => {
+    expect(checkRaise(open, registerA, changedAt, isMinuteOver)).toEqual(expected);
   });
 });
