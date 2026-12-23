@@ -6,13 +6,14 @@ import { createHash } from 'node:crypto';
 // quarter it began, and it stays with the quarters of the last plan unless moving saves
 // real money or is needed. Real solver and real config builder; persistence, the inverter
 // and Home Assistant are fakes. The solver is wrapped to see every LP and its options.
-const solver = vi.hoisted(() => ({ solves: [], hook: null }));
+const solver = vi.hoisted(() => ({ solves: [], hook: null, created: 0 }));
 
 vi.mock('../../../vendor/highs-build/highs.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     default: async (opts) => {
       const instance = await actual.default(opts);
+      solver.created++;
       return {
         solve(lp, options) {
           solver.solves.push({ lp, options });
@@ -509,6 +510,195 @@ describe('a car that can\'t be read for long', () => {
     expect((await computePlan()).cfg.ev).toBeDefined();
     vi.setSystemTime(at(9, 1));
     expect((await computePlan()).cfg.ev).toBeUndefined();
+  });
+});
+
+describe('a multi-day plan that is not made in time', () => {
+  const CHEAP = between(1, 0, 3, 15);
+  const isFixed = ({ lp }) => lp.includes('c_ev_fixed_');
+  const isMultiDay = ({ lp }) => lp.includes('c_carry_over:');
+  const TIME_LIMIT = { Status: 'Time limit reached', ObjectiveValue: 0, Columns: {} };
+
+  beforeEach(() => {
+    settings.extendedHorizon = { mode: 'on', extraDays: 1, forecastUrl: 'http://x', region: 'NL', importVat_percent: 21, riskMargin_cents_per_kWh: 1, refreshMinutes: 60 };
+    prices = h => 14 + 1.21 * (h >= 1 && h < 6 ? 5 : 10 + (h % 7));
+    house.forecast = h => (Math.floor(h) % 24 >= 1 && Math.floor(h) % 24 < 6 ? 5 : 10 + (Math.floor(h) % 24 % 7));
+    // Only the free multi-day solve is too slow.
+    solver.hook = solve => (isMultiDay(solve) && !isFixed(solve) && getLastPlan() ? TIME_LIMIT : undefined);
+  });
+
+  it('is made with the car in the quarters of the last plan', async () => {
+    expect(quarters(await plan(at(0, 10), 50))).toEqual(CHEAP);
+    // Now 04:00 and 05:00 are a little cheaper, so the plan on published prices has other quarters.
+    prices = h => 14 + 1.21 * (h === 4 || h === 5 ? 4.9 : h >= 1 && h < 6 ? 5 : 10 + (h % 7));
+    const p = await plan(at(0, 15), 50);
+    expect(quarters(p)).toEqual(CHEAP);
+    expect(p.summary.extendedHorizon).toMatchObject({ status: 'extended' });
+    expect(p.summary.horizonWarnings).toBeUndefined();
+    expect(p.rows.some(r => r.priceForecast)).toBe(true);
+    expect(getLastPlan()).toBe(p);
+    // One extra solve, with the gap of the multi-day one, and no second one to compare with.
+    expect(solver.solves.map(s => [isMultiDay(s), isFixed(s), s.options.time_limit])).toEqual([[false, false, 30], [true, false, 15], [true, true, 5]]);
+    expect(solver.solves[2].options).toEqual({ ...solver.solves[1].options, time_limit: 5 });
+  });
+
+  it('has as many quarters as the car needs now', async () => {
+    await plan(at(0, 10), 50);
+    expect(quarters(await plan(at(0, 15), 53))).toEqual(between(1, 0, 3, 0));
+    expect(solver.solves).toHaveLength(3);
+    expect(quarters(await plan(at(0, 20), 46))).toEqual(between(1, 0, 3, 30));
+    expect(solver.solves).toHaveLength(3);
+  });
+
+  it('moves the car when that saves real money, like any other plan', async () => {
+    await plan(at(0, 10), 50);
+    prices = h => 14 + 1.21 * (h >= 3 && h < 6 ? 2 : h >= 1 && h < 6 ? 5 : 10 + (h % 7));
+    const p = await plan(at(0, 15), 50);
+    expect(quarters(p)).toEqual(between(3, 0, 5, 15));
+    expect(p.summary.extendedHorizon.status).toBe('extended');
+    expect(solver.solves).toHaveLength(3);
+  });
+
+  it('leaves to the forecast days what waited for them', async () => {
+    settings.evDepartureTime = '';
+    // An hour tonight is as cheap as the forecast days; the rest of the charge waits for those.
+    const market = h => (h >= 24 ? 5 : h === 1 ? 3 : 25 + (h % 7));
+    prices = h => 14 + 1.21 * market(h);
+    house.forecast = h => market(Math.floor(h));
+    const waits = p => p.rows.some(r => r.priceForecast && r.ev_charge > 0);
+    const first = await plan(at(0, 10), 50);
+    expect(quarters(first)).toEqual(between(1, 0, 2, 0));
+    expect(waits(first)).toBe(true);
+    const p = await plan(at(0, 15), 50);
+    expect(p.summary.extendedHorizon.status).toBe('extended');
+    expect(quarters(p)).toEqual(between(1, 0, 2, 0));
+    expect(waits(p)).toBe(true);
+    // Nearly full after all: no more of tonight's quarters than it takes.
+    expect(quarters(await plan(at(0, 20), 74))).toEqual(between(1, 0, 1, 30));
+  });
+
+  it.each([
+    ['is not solved in time either', () => TIME_LIMIT],
+    ['throws', () => { throw new Error('wasm trap'); }],
+    ['would miss the target', ({ instance, lp, options }) => {
+      const result = instance.solve(lp, options);
+      return { ...result, Columns: { ...result.Columns, ev_target_shortfall: { Primal: 3000 } } };
+    }],
+  ])('is on published prices only when the one with the last quarters %s', async (_name, answer) => {
+    await plan(at(0, 10), 50);
+    const { hook } = solver;
+    solver.hook = solve => hook(solve) ?? (isMultiDay(solve) && isFixed(solve) ? answer(solve) : undefined);
+    const p = await plan(at(0, 15), 50);
+    expect(p.summary.extendedHorizon).toMatchObject({ status: 'firmOnly', reason: 'the extended solve ended with status "Time limit reached"' });
+    expect(quarters(p)).toEqual(CHEAP);
+    expect(getLastPlan()).toBe(p);
+  });
+
+  it('is on published prices only when there is no plan to follow', async () => {
+    solver.hook = solve => (isMultiDay(solve) ? TIME_LIMIT : undefined);
+    const p = await plan(at(0, 10), 50);
+    expect(p.summary.extendedHorizon.status).toBe('firmOnly');
+    expect(solver.solves).toHaveLength(2);
+  });
+
+  // The solves of one plan run without a pause: the charge limiter and the other loops wait for them.
+  it.each([
+    // [multi-day horizon, seconds the first solve takes, limits of all solves, seconds they may take together]
+    ['on', 1, [30, 15, 5, 5], 45],
+    ['on', 27, [30, 15, 3], 45],
+    ['on', 29.99999, [30, 15, 0], 45],
+    ['off', 1, [30, 5], 30],
+    ['off', 27, [30, 3], 30],
+    ['no forecast', 27, [30, 3], 30],
+  ])('takes no longer than before, horizon %s, first solve %s s', async (horizon, first_s, limits, max_s) => {
+    if (horizon === 'off') settings.extendedHorizon = undefined;
+    await plan(at(0, 10), 50);
+    prices = h => 14 + 1.21 * (h === 4 || h === 5 ? 4.9 : h >= 1 && h < 6 ? 5 : 10 + (h % 7));
+    if (horizon === 'no forecast') vi.mocked(await import('../../../api/services/data-store.ts')).updateData.mockImplementation(async (f) => { const d = data(); delete d.priceForecast; return f(d) ?? d; });
+    // The first solve takes `first_s`, every other one all the time it gets.
+    let clock_s = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock_s * 1000);
+    solver.hook = ({ options }) => {
+      if (solver.solves.length === 1) { clock_s += first_s; return undefined; }
+      clock_s += options.time_limit;
+      return TIME_LIMIT;
+    };
+    const p = await plan(at(0, 15), 50);
+    expect(solver.solves.map(s => Math.round(s.options.time_limit * 100) / 100)).toEqual(limits);
+    expect(clock_s).toBeLessThanOrEqual(max_s);
+    expect(p.result.Status).toBe('Optimal');
+    expect(getLastPlan()).toBe(p);
+  });
+
+  it('is not tried again when no time is left', async () => {
+    await plan(at(0, 10), 50);
+    let clock_s = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock_s * 1000);
+    solver.hook = () => { clock_s += 30; return solver.solves.length === 1 ? undefined : TIME_LIMIT; };
+    const p = await plan(at(0, 15), 50);
+    expect(solver.solves).toHaveLength(2);
+    expect(p.summary.extendedHorizon.status).toBe('firmOnly');
+  });
+});
+
+describe('the extra solve with the quarters of the last plan', () => {
+  const cheaper = () => { prices = h => (h === 4 || h === 5 ? 19.9 : h >= 1 && h < 6 ? 20 : 30); };
+  const fixed = () => solver.solves.filter(s => s.lp.includes('c_ev_fixed_'));
+
+  it('is as exact as the solve it is compared with', async () => {
+    await plan(at(0, 10), 50);
+    cheaper();
+    await plan(at(0, 15), 50);
+    expect(fixed().map(s => s.options)).toEqual([{ ...solver.solves[0].options, time_limit: 5 }]);
+  });
+
+  it('is as exact as the multi-day solve it is compared with', async () => {
+    settings.extendedHorizon = { mode: 'on', extraDays: 1, forecastUrl: 'http://x', region: 'NL', importVat_percent: 21, riskMargin_cents_per_kWh: 1, refreshMinutes: 60 };
+    const price = h => (h >= 1 && h < 6 ? 5 : 10 + (h % 7));
+    prices = h => 14 + 1.21 * price(h);
+    house.forecast = h => price(Math.floor(h) % 24);
+    await plan(at(0, 10), 50);
+    prices = h => 14 + 1.21 * (h === 4 || h === 5 ? 4.9 : price(h));
+    await plan(at(0, 15), 50);
+    const multiDay = solver.solves[1].options;
+    expect(multiDay).toMatchObject({ mip_rel_gap: 0, time_limit: 15 });
+    expect(fixed().map(s => s.options)).toEqual([{ ...multiDay, time_limit: 5 }]);
+  });
+
+  it('says where the rebalance hold is', async () => {
+    Object.assign(settings, { rebalanceEnabled: true });
+    await plan(at(0, 10), 50);
+    cheaper();
+    // The same plan, but with the hold at slot 40.
+    solver.hook = ({ instance, lp, options }) => {
+      if (!lp.includes('c_ev_fixed_')) return undefined;
+      const result = instance.solve(lp, options);
+      const holds = Object.keys(result.Columns).filter(name => name.startsWith('start_balance_'));
+      return { ...result, Columns: { ...result.Columns, ...Object.fromEntries(holds.map(name => [name, { Primal: name === 'start_balance_40' ? 1 : 0 }])) } };
+    };
+    const p = await plan(at(0, 15), 50);
+    expect(quarters(p)).toEqual(between(1, 0, 3, 15));
+    expect(p.rebalanceWindow).toEqual({ startIdx: 40, endIdx: 43 });
+  });
+
+  it('is followed by a new solver when it throws', async () => {
+    await plan(at(0, 10), 50);
+    cheaper();
+    solver.hook = ({ lp }) => { if (lp.includes('c_ev_fixed_')) throw new Error('wasm trap'); };
+    const { created } = solver;
+    await plan(at(0, 15), 50);
+    expect(solver.created).toBe(created);
+    await plan(at(0, 20), 50);
+    expect(solver.created).toBe(created + 1);
+  });
+
+  it('is not made after a plan that was not finished in time', async () => {
+    await plan(at(0, 10), 50);
+    cheaper();
+    solver.hook = ({ instance, lp, options }) => ({ ...instance.solve(lp, options), Status: 'Time limit reached' });
+    const p = await plan(at(0, 15), 50);
+    expect(p.result.Status).toBe('Time limit reached');
+    expect(solver.solves).toHaveLength(1);
   });
 });
 

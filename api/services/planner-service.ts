@@ -5,8 +5,8 @@ import highsFactory from '../../vendor/highs-build/highs.js';
 import { mapRowsToDessV2, countFirmRows } from '../../lib/dess-mapper.ts';
 import { annotatePvCurtailmentSlots } from '../../lib/pv-curtailment.ts';
 import { buildLP, isRebalanceHoldDeferred } from '../../lib/build-lp.ts';
-import { followedEvSlots } from '../../lib/ev-follow-plan.ts';
-import { solveOptionsFor, extendedSolveOptions } from '../../lib/solve-options.ts';
+import { evSlotsWithoutFreePlan, followedEvSlots } from '../../lib/ev-follow-plan.ts';
+import { solveOptionsFor, extendedSolveOptions, SOLVE_TIME_LIMIT_S, EXTENDED_SOLVE_TIME_LIMIT_S } from '../../lib/solve-options.ts';
 import { parseSolution, assertUsableSolution, type HighsSolution } from '../../lib/parse-solution.ts';
 import { buildPlanSummary } from '../../lib/plan-summary.ts';
 import type { SolverConfig, PlanSummary, PlanRow, TimeSeries, ExportTariffInfo, ExtendedHorizonSummary } from '../../lib/types.ts';
@@ -632,31 +632,59 @@ async function recordRebalanceProgress(
 const EV_FOLLOW_MAX_COST_CENTS = 3;
 
 /**
+ * What one extra solve, with the car's quarters fixed, may take at most (seconds).
+ * It takes well under two: which quarters the car charges in is the hard part.
+ */
+const EXTRA_SOLVE_TIME_LIMIT_S = 5;
+
+/**
+ * Solve `cfg` with the car in `evFixedSlots` and return the solution when it is
+ * Optimal. The solves of a plan run without a pause, so this one gets only what is
+ * left of the time the plan's normal solves may take together: `isMultiDay` says
+ * whether the multi-day one was among them, `solvesStartedAt` when the first began.
+ * Null, also without any time left: the plan made before it stays.
+ */
+function solveWithFixedEvSlots(
+  highs: HighsInstance, cfg: SolverConfig, evFixedSlots: number[], options: Record<string, number>, isMultiDay: boolean, solvesStartedAt: number,
+): HighsSolution | null {
+  const t0 = performance.now();
+  const left_s = SOLVE_TIME_LIMIT_S + (isMultiDay ? EXTENDED_SOLVE_TIME_LIMIT_S : 0) - (t0 - solvesStartedAt) / 1000;
+  if (left_s <= 0) return null;
+  try {
+    const result = highs.solve(
+      buildLP({ ...cfg, ev: { ...cfg.ev!, evFixedSlots } }),
+      { ...options, time_limit: Math.min(EXTRA_SOLVE_TIME_LIMIT_S, left_s) },
+    );
+    console.log('[calculate] solve with the last quarters for the car', { status: result.Status, solveMs: Math.round(performance.now() - t0) });
+    return result.Status === 'Optimal' ? result : null;
+  } catch (err) {
+    highsPromise = undefined; // same recovery as solveWithPinnedHoldFallback
+    console.error('[calculate] solve with the last quarters for the car threw:', (err as Error).message);
+    return null;
+  }
+}
+
+/**
  * Solve the plan once more with the car in the quarters the last plan chose, and
  * return that solution when it costs hardly more than `plan`. The home battery is
  * planned around those quarters like in any other plan. A target or floor that
  * would be missed costs far more than the limit, so then `plan` stays, as it does
  * when this solve is not Optimal.
  */
-function solveFollowingLastPlan(highs: HighsInstance, last: LastEvPlan, plan: ExtendedPlan, options: Record<string, number>): HighsSolution | null {
+function solveFollowingLastPlan(
+  highs: HighsInstance, last: LastEvPlan, plan: ExtendedPlan, options: Record<string, number>, isMultiDay: boolean, solvesStartedAt: number,
+): HighsSolution | null {
   const evFixedSlots = followedEvSlots(last, plan.rows, plan.cfg);
-  if (!evFixedSlots) return null;
-  const t0 = performance.now();
-  let result: HighsSolution;
-  try {
-    result = highs.solve(buildLP({ ...plan.cfg, ev: { ...plan.cfg.ev!, evFixedSlots } }), options);
-  } catch (err) {
-    highsPromise = undefined; // same recovery as solveWithPinnedHoldFallback
-    console.error('[calculate] solve with the last quarters for the car threw:', (err as Error).message);
-    return null;
-  }
+  const result = evFixedSlots && solveWithFixedEvSlots(highs, plan.cfg, evFixedSlots, options, isMultiDay, solvesStartedAt);
+  if (!result) return null;
   const extraCost_cents = result.ObjectiveValue! - plan.result.ObjectiveValue!;
-  const isFollowed = result.Status === 'Optimal' && extraCost_cents <= EV_FOLLOW_MAX_COST_CENTS;
-  console.log(`[calculate] the car ${isFollowed ? 'stays with' : 'leaves'} the quarters of the last plan`, {
-    status: result.Status, extraCost_cents: roundPower(extraCost_cents), solveMs: Math.round(performance.now() - t0),
-  });
+  const isFollowed = extraCost_cents <= EV_FOLLOW_MAX_COST_CENTS;
+  console.log(`[calculate] the car ${isFollowed ? 'stays with' : 'leaves'} the quarters of the last plan`, { extraCost_cents: roundPower(extraCost_cents) });
   return isFollowed ? result : null;
 }
+
+/** How far a solution stays below the car's target (Wh). */
+const evShortfall_Wh = (result: HighsSolution): number => result.Columns?.['ev_target_shortfall']?.Primal ?? 0;
 
 /** The extended plan that replaces the firm-only one. */
 interface ExtendedPlan {
@@ -669,6 +697,10 @@ interface ExtendedPlan {
 interface ExtendedHorizonOutcome {
   /** Set only when the extended solve was Optimal: the plan to use. */
   plan?: ExtendedPlan;
+  /** Whether the extended solve was made at all (not for a skip). */
+  isSolved: boolean;
+  /** Set when `plan` was made with the car's quarters fixed: there is nothing to compare it with. */
+  isEvFixed?: boolean;
   summary: ExtendedHorizonSummary;
   /** Warnings for the UI (logged with an [extended-horizon] prefix). */
   warnings: string[];
@@ -683,6 +715,10 @@ interface ExtendedHorizonInput {
   settings: Settings;
   data: Data;
   timing: { startMs: number; stepMin: number };
+  /** The last plan, when this one may follow its quarters for the car. */
+  followedPlan: LastEvPlan | undefined;
+  /** When the first solve of this plan began (performance.now()). */
+  solvesStartedAt: number;
 }
 
 /**
@@ -724,14 +760,21 @@ function firmObjectiveOf(firmResult: HighsSolution): { firmObjective?: number } 
  * rebalance start, extendedSolveOptions). The firm-only plan stays the plan
  * unless this solve is Optimal; every other outcome (a skip, a non-Optimal or
  * failed solve) returns a warning and the firm-only status.
+ *
+ * Choosing the car's quarters can take this solve to its time limit, for example
+ * with a grid connection smaller than the car's power. When there is a last plan to
+ * follow, it is then solved once more with the car in that plan's quarters, or in those
+ * of the firm-only plan when they are really cheaper. The result is used unless the car
+ * would miss more of its target than in the firm-only plan.
  */
 function solveExtendedHorizon(highs: HighsInstance, input: ExtendedHorizonInput): ExtendedHorizonOutcome {
-  const { firmCfg, firmResult, firmRows, firmRebalanceWindow, settings, data, timing } = input;
+  const { firmCfg, firmResult, firmRows, firmRebalanceWindow, settings, data, timing, followedPlan, solvesStartedAt } = input;
   const firmSlots = firmCfg.load_W.length;
   const stepMs = firmCfg.stepSize_m * 60_000;
   const firmEndMs = timing.startMs + firmSlots * stepMs;
   const firmObjective = firmObjectiveOf(firmResult);
   const firmOnly = (reason: string, fit?: ExtendedHorizonSummary['fit']): ExtendedHorizonOutcome => ({
+    isSolved: fit !== undefined,
     summary: { mode: 'on', firmEndMs, endMs: firmEndMs, extendedSlots: 0, ...firmObjective, ...(fit ? { fit } : {}), status: 'firmOnly', reason },
     warnings: [`Multi-day horizon not used: ${reason} — planning with published prices only`],
   });
@@ -756,9 +799,10 @@ function solveExtendedHorizon(highs: HighsInstance, input: ExtendedHorizonInput)
   const rebalanceDeferred = isRebalanceHoldDeferred(cfg);
 
   const t0 = performance.now();
+  const options = extendedSolveOptions({ firmObjective: firmResult.ObjectiveValue ?? NaN });
   let result: HighsSolution;
   try {
-    result = highs.solve(buildLP(cfg), extendedSolveOptions({ firmObjective: firmResult.ObjectiveValue ?? NaN }));
+    result = highs.solve(buildLP(cfg), options);
   } catch (err) {
     // A throwing WASM solve: same recovery as solveWithPinnedHoldFallback
     // (drop the instance so the next lookup builds a fresh one).
@@ -776,8 +820,14 @@ function solveExtendedHorizon(highs: HighsInstance, input: ExtendedHorizonInput)
     rebalanceDeferred,
     solveMs: Math.round(performance.now() - t0),
   });
-  if (result.Status !== 'Optimal') {
-    return firmOnly(`the extended solve ended with status "${result.Status}"`, fit);
+  const isEvFixed = result.Status !== 'Optimal';
+  if (isEvFixed) {
+    const followed = followedPlan && cfg.ev
+      && solveWithFixedEvSlots(highs, cfg, evSlotsWithoutFreePlan(followedPlan, firmRows, cfg, EV_FOLLOW_MAX_COST_CENTS), options, true, solvesStartedAt);
+    if (!followed || evShortfall_Wh(followed) > evShortfall_Wh(firmResult) + 1) {
+      return firmOnly(`the extended solve ended with status "${result.Status}"`, fit);
+    }
+    result = followed;
   }
   if (rebalanceDeferred) {
     console.log('[extended-horizon] the rebalance hold does not fit in the published-price part; it stays pending');
@@ -788,6 +838,8 @@ function solveExtendedHorizon(highs: HighsInstance, input: ExtendedHorizonInput)
   const cutShort = extensionCutShortWarning(info, settings);
   return {
     plan: { cfg, result, rows, ...(rebalanceWindow ? { rebalanceWindow } : {}) },
+    isSolved: true,
+    isEvFixed,
     summary: {
       mode: 'on',
       firmEndMs,
@@ -874,24 +926,25 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
   const firmCfg = cfg;
   if (settings.extendedHorizon?.mode === 'on') {
     if (result.Status === 'Optimal') {
-      extended = solveExtendedHorizon(highs, { firmCfg: cfg, firmResult: result, firmRows, firmRebalanceWindow, settings, data, timing });
+      extended = solveExtendedHorizon(highs, { firmCfg: cfg, firmResult: result, firmRows, firmRebalanceWindow, settings, data, timing, followedPlan, solvesStartedAt: t0 });
       if (extended.plan) {
         ({ cfg, result, rows, rebalanceWindow } = extended.plan);
       }
     } else {
       const firmEndMs = timing.startMs + cfg.load_W.length * cfg.stepSize_m * 60_000;
       extended = {
+        isSolved: false,
         summary: { mode: 'on', firmEndMs, endMs: firmEndMs, extendedSlots: 0, ...firmObjectiveOf(result), status: 'firmOnly', reason: 'the published-price plan is not Optimal' },
         warnings: [],
       };
     }
   }
 
-  if (followedPlan && cfg.ev && result.Status === 'Optimal') {
+  if (followedPlan && cfg.ev && result.Status === 'Optimal' && !extended?.isEvFixed) {
     const options = extended?.plan
       ? extendedSolveOptions({ firmObjective: extended.summary.firmObjective ?? NaN })
       : solveOptionsFor(cfg);
-    const followed = solveFollowingLastPlan(await getHighsInstance(), followedPlan, { cfg, result, rows }, options);
+    const followed = solveFollowingLastPlan(await getHighsInstance(), followedPlan, { cfg, result, rows }, options, extended?.isSolved === true, t0);
     if (followed) {
       result = followed;
       rows = attachOriginalPredictionValues(parseSolution(result, cfg, timing), data);

@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { describe, it, expect } from 'vitest';
-import { chargesEvAt, followedEvSlots, plannedEvSoc } from '../../lib/ev-follow-plan.ts';
+import { chargesEvAt, evSlotsWithoutFreePlan, followedEvSlots, plannedEvSoc } from '../../lib/ev-follow-plan.ts';
 
 const Q = 15 * 60_000;
 const T0 = Date.parse('2026-12-21T23:00:00Z');
@@ -115,6 +115,39 @@ describe('followedEvSlots', () => {
     expect(follow([4, 5, 6], [], { forecast: [20, 21, 22] })).toEqual([4, 5, 6]);
     // Less is needed than before: only that much is kept.
     expect(follow([4, 5, 6], [], { forecast: [20, 21] })).toEqual([4, 5]);
+  });
+});
+
+describe('evSlotsWithoutFreePlan', () => {
+  // One quarter puts 3 % in the car, as in the rows.
+  const ev = { evInitialSoc_percent: 71, evTargetSoc_percent: 80, evBatteryCapacity_Wh: 11040 / 4 / 0.03, evChargeEfficiency_percent: 100 };
+  const slots = (last, firm, extra = {}, price = FLAT) => evSlotsWithoutFreePlan(planOf(last), rowsOf(firm), cfgOf(price, { ...ev, ...extra }), 3);
+
+  it('takes the number from the plan on published prices and the quarters from the last plan', () => {
+    expect(slots([4, 5, 6], [8, 9, 10])).toEqual([4, 5, 6]);
+    expect(slots([4, 5, 6], [8, 9])).toEqual([4, 5]);
+    expect(slots([4, 5, 6], [8, 9, 10, 11])).toEqual([3, 4, 5, 6]);
+  });
+
+  it('takes those of the plan on published prices when they are more than the limit cheaper', () => {
+    // Two quarters of 2.76 kWh: 0.5 ct/kWh saves 2.76 cents, 0.6 saves 3.3.
+    const cheaper = (by) => FLAT.map((p, t) => (t === 8 || t === 9 ? p - by : p));
+    expect(slots([4, 5], [8, 9], {}, cheaper(0.5))).toEqual([4, 5]);
+    expect(slots([4, 5], [8, 9], {}, cheaper(0.6))).toEqual([8, 9]);
+  });
+
+  it('takes those of the plan on published prices when they are the same or the last plan has none', () => {
+    expect(slots([4, 5], [4, 5])).toEqual([4, 5]);
+    expect(slots([], [4, 5])).toEqual([4, 5]);
+  });
+
+  it('keeps what the last plan chose, as far as needed, when the charge may wait for a forecast day', () => {
+    // The plan on published prices charges it all, or nothing at all: it knows no later day.
+    for (const firm of [[8, 9, 10], []]) {
+      expect(slots([5], firm, { evDeferToForecast: true })).toEqual([5]);
+      expect(slots([], firm, { evDeferToForecast: true })).toEqual([]);
+      expect(slots([4, 5, 6, 7], firm, { evDeferToForecast: true })).toEqual([4, 5, 6]);
+    }
   });
 });
 
