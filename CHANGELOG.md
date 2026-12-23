@@ -5,12 +5,18 @@
 **After the update**
 
 - **Nothing to do.** No setting changes.
-- **OptiVolt now really stops the car at the end of a planned block and starts it for the next one.** Until now most starts were not recognised, so the car charged on to its own limit, whatever the plan said.
-  - **It can start and stop more often than the plan seems to ask for.** In a simulation of 220 nights the car started 3 times a night on average and 10 times at worst, where the plan had 2 blocks; with 0.7.91 it was 1.5 times. It still reached its target.
-  - The reason is the plan, which is made again every 5 minutes and changes its mind about the running quarter of an hour. That is not changed in this version.
+- **OptiVolt now really stops the car at the end of a planned block and starts it for the next one.** Until now most starts were not recognised, so the car charged on to its own limit, whatever the plan said. In a simulation of 220 nights the car started 1.7 times a night on average for the 1.7 blocks in the plan, and reached its target every night.
 
 **Car**
 
+- **A new plan no longer makes the car stop and start.** The plan is made again every 5 minutes, and it changed its mind about the car each time: it counted what the running quarter of an hour had already charged twice, and it swapped quarters that cost the same. With real stops that would have been 3.1 starts a night, 10 at worst.
+  - A quarter in which the car charges as planned is finished. It still stops, as before, when the target is reached, you press Stop, the car is unplugged, the price is above your limit or EV charging is switched off.
+  - For the quarters after it the car stays with the last plan, unless moving saves more than 3 cents over the whole plan, or the target or the "ready by" time needs it. A quarter more or less goes at the edge of a block.
+  - The plan, the schedule for the inverter and the charger follow the same quarters, so the home battery doesn't discharge into a car that charges on.
+  - A charge that runs right up to the "ready by" time keeps a little in hand, because a real charge is slower than planned.
+  - After a restart, or with another setting, target or "ready by" time, the car is planned from scratch, as before.
+  - Without a car to charge, the plan for the home battery is made exactly as before.
+- **When Home Assistant can't tell the car's level or whether it is plugged in,** a car that was charging as planned goes on. It used to drop out of the plan, stop, and start again minutes later.
 - **A start that the car answers slowly counts as given.** Home Assistant wakes a sleeping car before it passes the start on, which takes up to half a minute. OptiVolt gave up after 10 s and didn't see that the car had started. It then sent the start again every minute, 59 times in one night, never set the charge current and would never have sent the stop.
   - Commands to the charger now get 60 s. All other calls to Home Assistant keep their 10 s.
   - After a command that failed or timed out, OptiVolt looks at the charger's switch on the next tick. If it shows what was asked, the command counts as given: no repeat, the current is set, and the stop goes out when the plan wants it.
