@@ -1,0 +1,410 @@
+// @ts-nocheck
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createHash } from 'node:crypto';
+
+// A new plan every five minutes must not make the car stop and start: it finishes the
+// quarter it began, and it stays with the quarters of the last plan unless moving saves
+// real money or is needed. Real solver and real config builder; persistence, the inverter
+// and Home Assistant are fakes. The solver is wrapped to see every LP and its options.
+const solver = vi.hoisted(() => ({ solves: [], hook: null }));
+
+vi.mock('../../../vendor/highs-build/highs.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    default: async (opts) => {
+      const instance = await actual.default(opts);
+      return {
+        solve(lp, options) {
+          solver.solves.push({ lp, options });
+          return solver.hook?.({ instance, lp, options }) ?? instance.solve(lp, options);
+        },
+      };
+    },
+  };
+});
+vi.mock('../../../api/services/settings-store.ts');
+vi.mock('../../../api/services/data-store.ts');
+vi.mock('../../../api/services/vrm-refresh.ts');
+vi.mock('../../../api/services/mqtt-service.ts');
+vi.mock('../../../api/services/plan-history-store.ts');
+vi.mock('../../../api/services/ha-client.ts');
+vi.mock('../../../api/services/pv-curtailment.ts');
+
+import { wireUpdateSettings } from '../helpers/settings-store-mock.js';
+import { wireUpdateData } from '../helpers/data-store-mock.js';
+
+const Q = 15 * 60_000;
+const MIN = 60_000;
+const MIDNIGHT = Date.parse('2026-12-21T23:00:00Z'); // 00:00 CET, 22 December
+const at = (h, m = 0) => MIDNIGHT + (h * 60 + m) * MIN;
+const iso = ms => new Date(ms).toISOString();
+const PER_SLOT = 11040 * 0.25 * 0.94 / 75000 * 100; // % of the car per quarter
+
+let settings, prices, load, house, computePlan, getLastPlan, planAndMaybeWrite, setDynamicEssSchedule;
+
+const series = (f, hours = 24) => ({ start: iso(MIDNIGHT), step: 15, values: Array.from({ length: hours * 4 }, (_, i) => f(i / 4)) });
+const data = () => ({
+  load: series(() => load, 72), pv: series(() => 0, 72),
+  importPrice: series(h => prices(Math.floor(h))), exportPrice: series(h => prices(Math.floor(h))),
+  soc: { value: house.battery, timestamp: iso(Date.now()) },
+  ...(settings.extendedHorizon ? {
+    priceForecast: { fetchedAt: iso(at(0)), publishedEnd: iso(at(24)), region: 'NL', series: series(h => house.forecast(h), 72) },
+  } : {}),
+});
+
+/** Plan at `ms`, with the car showing `soc` since `readAt`. */
+async function plan(ms, soc, readAt = ms) {
+  vi.setSystemTime(ms);
+  Object.assign(house, { soc: String(soc), readAt });
+  solver.solves.length = 0;
+  return computePlan();
+}
+const quarters = p => p.rows.filter(r => r.ev_charge > 0 && !r.priceForecast)
+  .map(r => new Date(r.timestampMs).toLocaleTimeString('nl-NL', { timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit' }));
+const between = (h1, m1, h2, m2) => Array.from({ length: (at(h2, m2) - at(h1, m1)) / Q }, (_, i) => iso(at(h1, m1) + i * Q + 3600_000).slice(11, 16));
+const lpWasFixed = () => solver.solves.some(s => s.lp.includes('c_ev_fixed_'));
+
+beforeEach(async () => {
+  vi.resetModules();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.clearAllMocks();
+  solver.hook = null;
+  settings = {
+    stepSize_m: 15, batteryCapacity_Wh: 20000, minSoc_percent: 10, maxSoc_percent: 100,
+    maxChargePower_W: 4000, maxDischargePower_W: 4000, maxGridImport_W: 18000, maxGridExport_W: 5000,
+    chargeEfficiency_percent: 95, dischargeEfficiency_percent: 95, batteryCost_cent_per_kWh: 1, idleDrain_W: 0,
+    terminalSocValuation: 'zero', terminalSocCustomPrice_cents_per_kWh: 0,
+    dataSources: { load: 'vrm', pv: 'vrm', prices: 'api', soc: 'api' }, rebalanceEnabled: false, rebalanceHoldHours: 1,
+    haUrl: 'http://ha.local:8123', haToken: 't',
+    evEnabled: true, evSocSensor: 'car.level', evPlugSensor: 'car.plug', evTargetSocEntity: 'car.limit',
+    evMinChargeCurrent_A: 16, evMaxChargeCurrent_A: 16, evChargePhases: 3, evBatteryCapacity_kWh: 75,
+    evTargetSoc_percent: 80, evChargeEfficiency_percent: 94, evDepartureTime: '09:00', evDepartureDay: 'today', evMaxPlanAgeSeconds: 1800,
+  };
+  house = { battery: 10, plug: 'on', soc: '50', limit: '80', readAt: 0, forecast: () => 8 };
+  prices = h => (h >= 1 && h < 6 ? 20 : 30);
+  load = 500;
+  // Every test starts with a planner that has no last plan, so the fakes are loaded anew too.
+  const settingsStore = await import('../../../api/services/settings-store.ts');
+  settingsStore.loadSettings.mockImplementation(async () => structuredClone(settings));
+  settingsStore.saveSettings.mockResolvedValue();
+  wireUpdateSettings(settingsStore);
+  const dataStore = await import('../../../api/services/data-store.ts');
+  dataStore.loadData.mockImplementation(async () => data());
+  dataStore.saveData.mockResolvedValue();
+  wireUpdateData(dataStore);
+  (await import('../../../api/services/plan-history-store.ts')).savePlanSnapshot.mockResolvedValue();
+  ({ setDynamicEssSchedule } = await import('../../../api/services/mqtt-service.ts'));
+  setDynamicEssSchedule.mockResolvedValue();
+  const { fetchHaEntityState } = await import('../../../api/services/ha-client.ts');
+  fetchHaEntityState.mockImplementation(async ({ entityId }) => {
+    if (house.down) throw house.down === true ? new Error('502') : house.down;
+    return { state: { 'car.level': house.soc, 'car.plug': house.plug, 'car.limit': house.limit }[entityId], attributes: {}, last_updated: iso(house.readAt) };
+  });
+  for (const method of ['log', 'warn', 'error']) vi.spyOn(console, method).mockImplementation(() => {});
+  ({ computePlan, getLastPlan, planAndMaybeWrite } = await import('../../../api/services/planner-service.ts'));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('the plan of the home battery is that of 0.7.91', () => {
+  // sha256 of every LP and its options, recorded by running this test on v0.7.91 (05a8700).
+  const fingerprint = () => solver.solves.map(({ lp, options }) => createHash('sha256').update(`${lp}\n${JSON.stringify(options)}`).digest('hex').slice(0, 16));
+  const horizons = {
+    'published prices': undefined,
+    'with forecast days': { mode: 'on', extraDays: 1, forecastUrl: 'http://x', region: 'NL', importVat_percent: 21, riskMargin_cents_per_kWh: 1, refreshMinutes: 60 },
+  };
+
+  const RECORDED = {
+    'published prices': {
+      'unplugged': ['adad4f99883ee241', '8fd62506590a18ae'],
+      'at the target': ['f630d14a75c92b61'],
+      'above the target': ['0a16d36eea2bf892'],
+      'car charging switched off': ['62602f51c6769a9e'],
+    },
+    'with forecast days': {
+      'unplugged': ['adad4f99883ee241', '321fb6dc70dc44de', '8fd62506590a18ae'],
+      'at the target': ['f630d14a75c92b61', '84e25fa4ca5e5154'],
+      'above the target': ['0a16d36eea2bf892', '1d1ea89af85edb85'],
+      'car charging switched off': ['62602f51c6769a9e', 'e296bbefec7f8dd2'],
+    },
+  };
+
+  it.each(Object.keys(horizons))('no car, or nothing to charge, right after a plan that charged the car: %s', async (name) => {
+    if (horizons[name]) settings.extendedHorizon = horizons[name];
+    prices = h => 14 + 1.21 * (h >= 1 && h < 6 ? 5 : 8 + (h % 7));
+    house.forecast = h => (Math.floor(h) % 24 >= 1 && Math.floor(h) % 24 < 6 ? 5 : 8 + (Math.floor(h) % 24 % 7));
+    const seen = {};
+    const record = (what) => { seen[what] = fingerprint(); };
+    expect((await plan(at(1, 1), 50)).rows[0].ev_charge).toBeGreaterThan(0);
+    house.plug = 'off';
+    await plan(at(1, 6), 51);
+    record('unplugged');
+    house.plug = 'on';
+    await plan(at(1, 11), 52);
+    await plan(at(1, 16), 80);
+    record('at the target');
+    await plan(at(1, 21), 81);
+    record('above the target');
+    settings.evEnabled = false;
+    await plan(at(1, 26), 52);
+    record('car charging switched off');
+    expect(seen).toEqual(RECORDED[name]);
+  });
+});
+
+describe('a quarter that was begun is finished', () => {
+  // 13 quarters are needed at 01:00 and the cheap block has 12 left from 01:00 to 04:00, so the
+  // running quarter is the dear one that a new plan would like to be rid of.
+  beforeEach(() => { prices = h => (h === 0 ? 26 : h < 4 ? 20 : 50); });
+  const begin = () => plan(at(0, 45), 80 - 12.4 * PER_SLOT);
+
+  it('charges on when the level has risen, and counts the quarter once', async () => {
+    const first = await begin();
+    expect(quarters(first)).toEqual(between(0, 45, 4, 0));
+    // Ten minutes later 2.3 % is in the car. That is part of this quarter, not one less to charge.
+    const second = await plan(at(0, 55), 80 - 12.4 * PER_SLOT + PER_SLOT * 10 / 15);
+    expect(quarters(second)).toEqual(between(0, 45, 4, 0));
+    expect(second.rows[0].ev_soc_percent).toBeCloseTo(first.rows[0].ev_soc_percent - 0.5, 1);
+  });
+
+  it('charges on when the level jumps and the quarter is no longer needed', async () => {
+    await begin();
+    const jumped = await plan(at(0, 50), 80 - 10.4 * PER_SLOT);
+    expect(quarters(jumped)[0]).toBe('00:45');
+    // The next quarter follows from the new level.
+    expect(quarters(jumped).length).toBeLessThan(13);
+  });
+
+  it('ends at the target, so that the charger still stops there', async () => {
+    expect(quarters(await plan(at(1, 0), 75))).toEqual(['01:00', '01:15']);
+    // 79 % was read nine minutes before 01:15, so by the plan it is past 80 % there.
+    const p = await plan(at(1, 16), 79, at(1, 6));
+    expect(p.rows[0].ev_charge).toBeGreaterThan(0);
+    expect(p.rows[0].ev_soc_percent).toBeCloseTo(80, 3);
+    expect(p.rows[0].ev_plan_mode).toBe('planned');
+  });
+
+  it('gives way when the house needs the grid connection', async () => {
+    await begin();
+    load = 12000;
+    const p = await plan(at(0, 50), 40);
+    expect(p.result.Status).toBe('Optimal');
+    expect(p.rows[0].ev_charge).toBe(0);
+  });
+
+  it('copes with a car that is almost empty', async () => {
+    await plan(at(0, 45), 1);
+    const p = await plan(at(0, 58), 1);
+    expect(p.result.Status).toBe('Optimal');
+    expect(quarters(p)[0]).toBe('00:45');
+  });
+
+  it('says so in the schedule for the inverter: the home battery does not feed the car', async () => {
+    vi.setSystemTime(at(0, 45));
+    load = 1500;
+    house.battery = 40;
+    Object.assign(house, { soc: String(80 - 12.4 * PER_SLOT), readAt: at(0, 45) });
+    await planAndMaybeWrite({ writeToVictron: true });
+    vi.setSystemTime(at(0, 50));
+    Object.assign(house, { soc: String(80 - 10.4 * PER_SLOT), readAt: at(0, 50) });
+    await planAndMaybeWrite({ writeToVictron: true, forceWrite: true });
+    const written = setDynamicEssSchedule.mock.calls.at(-1)[0][0];
+    expect(written).toMatchObject({ timestampMs: at(0, 45), g2ev: 11040, b2ev: 0 });
+    expect(written.dess).toEqual(getLastPlan().rows[0].dess);
+  });
+
+  it.each([
+    ['the target is reached', () => { house.soc = '80'; }],
+    ['the car is unplugged', () => { house.plug = 'off'; }],
+    ['car charging is switched off', () => { settings.evEnabled = false; }],
+  ])('but not when %s', async (_name, change) => {
+    await begin();
+    vi.setSystemTime(at(0, 50));
+    change();
+    expect(quarters(await computePlan())).toEqual([]);
+  });
+
+  it('but not above the price limit', async () => {
+    Object.assign(settings, { evApplyPriceLimit: true, evMaxPrice_cents_per_kWh: 27 });
+    await begin();
+    prices = h => (h === 0 ? 28 : h < 4 ? 20 : 50);
+    expect(quarters(await plan(at(0, 50), 45))[0]).toBe('01:00');
+  });
+});
+
+describe('while the car cannot be read', () => {
+  beforeEach(() => { prices = h => (h >= 1 && h < 6 ? 20 : 50); });
+  const unread = [
+    ['its level is unknown', () => { house.soc = 'unknown'; }],
+    ['the plug is unavailable', () => { house.plug = 'unavailable'; }],
+    ['Home Assistant does not answer', () => { house.down = true; }],
+  ];
+
+  it.each(unread)('%s: it is taken to charge as planned', async (_name, change) => {
+    await plan(at(1, 0), 50);
+    const before = quarters(getLastPlan());
+    change();
+    for (const m of [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]) {
+      vi.setSystemTime(at(1, m));
+      if (house.soc !== 'unknown') Object.assign(house, { soc: String(50 + m / 15 * PER_SLOT), readAt: at(1, m) });
+      expect(quarters(await computePlan())[0]).toBe(`01:${String(Math.floor(m / 15) * 15).padStart(2, '0')}`);
+    }
+    // At 01:45 it has had three quarters, whether that was read or not.
+    const { evInitialSoc_percent } = getLastPlan().cfg.ev;
+    expect(evInitialSoc_percent).toBeGreaterThanOrEqual(50 + 3 * PER_SLOT - 0.51);
+    expect(evInitialSoc_percent).toBeLessThan(50 + 3 * PER_SLOT + 0.01);
+    expect(quarters(getLastPlan()).at(-1)).toBe(before.at(-1));
+  });
+
+  it.each(unread)('%s: without a last plan there is no car, as before', async (_name, change) => {
+    change();
+    vi.setSystemTime(at(1, 0));
+    expect(quarters(await computePlan())).toEqual([]);
+  });
+
+  it('an error that is not an Error is reported too', async () => {
+    await plan(at(1, 0), 50);
+    house.down = 'gone';
+    vi.setSystemTime(at(1, 5));
+    expect(quarters(await computePlan())[0]).toBe('01:00');
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('taken to charge as planned'), 'gone');
+  });
+
+  it('it is not charged past its target', async () => {
+    await plan(at(1, 0), 78);
+    house.soc = 'unknown';
+    for (const m of [10, 20, 30, 40]) {
+      vi.setSystemTime(at(1, m));
+      await computePlan();
+    }
+    expect(quarters(getLastPlan())).toEqual([]);
+  });
+});
+
+describe('the quarters of the last plan', () => {
+  const CHEAP = between(1, 0, 3, 15); // 9 quarters for 30 %
+  /** At 00:10 the car is planned from 01:00; then `change` happens, and at 00:15 there is a new plan. */
+  const replan = async (change = () => {}) => {
+    expect(quarters(await plan(at(0, 10), 50))).toEqual(CHEAP);
+    change();
+    return plan(at(0, 15), house.soc);
+  };
+
+  it('stay when another hour becomes a little cheaper', async () => {
+    const moved = await replan(() => { prices = h => (h === 4 || h === 5 ? 19.9 : h >= 1 && h < 6 ? 20 : 30); });
+    expect(quarters(moved)).toEqual(CHEAP);
+    expect(lpWasFixed()).toBe(true);
+  });
+
+  it('move when that saves real money', async () => {
+    const moved = await replan(() => { prices = h => (h === 4 || h === 5 ? 15 : h >= 1 && h < 6 ? 20 : 30); });
+    expect(quarters(moved)).toEqual(expect.arrayContaining(between(4, 0, 6, 0)));
+  });
+
+  it('get one beside them when the car needs more, and one less at the end when it needs less', async () => {
+    expect(quarters(await replan(() => { house.soc = '46'; }))).toEqual(between(1, 0, 3, 30));
+    expect(quarters(await plan(at(0, 20), 53))).toEqual(between(1, 0, 3, 0));
+  });
+
+  it('are not solved for again when the new plan has the same ones', async () => {
+    expect(quarters(await replan())).toEqual(CHEAP);
+    expect(lpWasFixed()).toBe(false);
+  });
+
+  it('give way when they would miss the target', async () => {
+    // The ready-by time is the same, but the prices, and with them the plan, now end earlier.
+    prices = h => (h >= 6 && h < 9 ? 20 : 30);
+    expect(quarters(await plan(at(0, 10), 50))[0]).toBe('06:00');
+    Object.assign(settings, { evDepartureTime: '09:00' });
+    house.soc = '20';
+    const more = await plan(at(0, 15), 20);
+    expect(more.rows.find(r => r.ev_target_met != null)).toMatchObject({ ev_target_met: true });
+    expect(quarters(more)).toEqual(expect.arrayContaining(between(6, 0, 9, 0)));
+  });
+
+  // 04:00 to 06:00 is a little cheaper now: too little to move for, but a plan from scratch takes it.
+  const cheaper = () => { prices = h => (h === 4 || h === 5 ? 19.9 : h >= 1 && h < 6 ? 20 : 30); };
+
+  it.each([
+    ['a setting changed', () => { settings.evChargeEfficiency_percent = 93; }],
+    ['the target changed', () => { house.limit = '85'; }],
+    ['the ready-by time changed', () => { settings.evDepartureTime = '08:00'; }],
+    ['the last plan is too old', () => { settings.evMaxPlanAgeSeconds = 1800; }, at(0, 41)],
+  ])('do not count when %s: the plan is made from scratch', async (_name, change, when = at(0, 15)) => {
+    await plan(at(0, 10), 50);
+    cheaper();
+    change();
+    const followed = await plan(when, 50);
+    expect(lpWasFixed()).toBe(false);
+    expect(solver.solves[0].lp).toContain(` = ${50 / 100 * 75000}\n`); // the level as it was read
+    expect(quarters(followed)).toEqual(expect.arrayContaining(between(4, 0, 6, 0)));
+  });
+
+  it.each([
+    ['is not solved in time', () => ({ Status: 'Time limit reached', ObjectiveValue: 0, Columns: {} })],
+    ['has no solution', () => ({ Status: 'Infeasible', Columns: {} })],
+    ['throws', () => { throw new Error('wasm trap'); }],
+  ])('are dropped when the plan with them %s', async (_name, answer) => {
+    const moved = await replan(() => {
+      cheaper();
+      solver.hook = ({ lp }) => (lp.includes('c_ev_fixed_') ? answer() : undefined);
+    });
+    expect(moved.result.Status).toBe('Optimal');
+    expect(getLastPlan()).toBe(moved);
+    expect(quarters(moved)).toEqual(expect.arrayContaining(between(4, 0, 6, 0)));
+  });
+});
+
+describe('a whole night with a new plan every five minutes', () => {
+  /**
+   * A car that charges at `pace` times the planned power, shows its level in whole percents every
+   * ten minutes, and does what the plan says with a minute's delay. The consumption changes a little
+   * from plan to plan.
+   */
+  async function night({ from, to, soc, pace }) {
+    let isOn = false;
+    let shown = [Math.round(soc), from];
+    const seen = { starts: 0, blocks: 0, pauses: [] };
+    let stoppedAt = -Infinity;
+    for (let ms = from; ms < to; ms += MIN) {
+      const m = (ms - from) / MIN;
+      if (m % 10 === 7) shown = [Math.round(soc), ms];
+      if (m % 5 === 2) {
+        load = 500 + 40 * ((m * 7) % 5);
+        await plan(ms, ...shown);
+      }
+      const row = getLastPlan()?.rows.findLast(r => r.timestampMs <= ms - MIN);
+      const wants = row?.ev_charge > 0 && shown[0] < 80 && soc < 80;
+      if (wants && !isOn) {
+        if (seen.starts++ === 0) {
+          seen.blocks = getLastPlan().rows.filter((r, i, rows) => r.ev_charge > 0 && !(rows[i - 1]?.ev_charge > 0)).length;
+        }
+        seen.pauses.push((ms - stoppedAt) / MIN);
+      }
+      if (!wants && isOn) stoppedAt = ms;
+      isOn = wants;
+      if (isOn) soc += PER_SLOT / 15 * pace;
+    }
+    return { ...seen, soc };
+  }
+
+  it('starts the car as often as the plan has blocks, and reaches the target', async () => {
+    prices = h => (h === 1 ? 20 : h === 2 ? 26 : h === 3 || h === 4 ? 19 : 32);
+    const { starts, blocks, pauses, soc } = await night({ from: at(0, 40), to: at(5, 0), soc: 44.3, pace: 0.97 });
+    expect(starts).toBeLessThanOrEqual(blocks);
+    expect(Math.min(...pauses)).toBeGreaterThan(10);
+    expect(Math.round(soc)).toBe(80);
+  }, 30_000);
+
+  it.each(['09:00', '09:10'])('keeps a quarter in hand when the charge runs up to the ready-by time %s', async (readyBy) => {
+    settings.evDepartureTime = readyBy;
+    // Twelve quarters at full power would just do; this car is 4 % slower.
+    prices = h => (h >= 6 && h < 9 ? 20 : h === 5 ? 24 : 40);
+    const { starts, blocks, soc } = await night({ from: at(5, 10), to: at(9, 0), soc: 38.9, pace: 0.96 });
+    expect(starts).toBeLessThanOrEqual(blocks);
+    expect(Math.round(soc)).toBe(80);
+  }, 30_000);
+});

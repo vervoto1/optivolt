@@ -5,6 +5,7 @@ import highsFactory from '../../vendor/highs-build/highs.js';
 import { mapRowsToDessV2, countFirmRows } from '../../lib/dess-mapper.ts';
 import { annotatePvCurtailmentSlots } from '../../lib/pv-curtailment.ts';
 import { buildLP, isRebalanceHoldDeferred } from '../../lib/build-lp.ts';
+import { followedEvSlots } from '../../lib/ev-follow-plan.ts';
 import { solveOptionsFor, extendedSolveOptions } from '../../lib/solve-options.ts';
 import { parseSolution, assertUsableSolution, type HighsSolution } from '../../lib/parse-solution.ts';
 import { buildPlanSummary } from '../../lib/plan-summary.ts';
@@ -12,7 +13,7 @@ import type { SolverConfig, PlanSummary, PlanRow, TimeSeries, ExportTariffInfo, 
 import {
   getSolverInputs, buildPlannerConfig, isMarketSourceConfigured, buildExtendedSolverConfig, persistPriceForecastFit,
   REBALANCE_PENDING_GIVE_UP_MS, REBALANCE_START_TOLERANCE_PERCENT,
-  type ExtendedHorizonInfo,
+  type ExtendedHorizonInfo, type LastEvPlan,
 } from './config-builder.ts';
 import { resolveEvMode } from './ev-mode.ts';
 import { updateSettings, loadSettings } from './settings-store.ts';
@@ -166,6 +167,8 @@ export interface ComputePlanResult {
   evDeadlineMs: number | null;
   /** Set while the plan first finishes the charge for this deadline, which has already passed. */
   evOverdueDeadlineMs?: number;
+  /** The settings the plan was made for: the next plan follows this one only while they are the same. */
+  settings: Settings;
 }
 
 /**
@@ -618,6 +621,40 @@ async function recordRebalanceProgress(
   return { ...data, rebalanceState };
 }
 
+/**
+ * What staying with the last plan's quarters for the car may cost (cents, for the
+ * whole plan). A solve may itself be 0.5 % off the best plan, which is 1 to 3
+ * cents here, so a smaller difference says nothing.
+ */
+const EV_FOLLOW_MAX_COST_CENTS = 3;
+
+/**
+ * Solve the plan once more with the car in the quarters the last plan chose, and
+ * return that solution when it costs hardly more than `plan`. The home battery is
+ * planned around those quarters like in any other plan. A target or floor that
+ * would be missed costs far more than the limit, so then `plan` stays, as it does
+ * when this solve is not Optimal.
+ */
+function solveFollowingLastPlan(highs: HighsInstance, last: LastEvPlan, plan: ExtendedPlan, options: Record<string, number>): HighsSolution | null {
+  const evFixedSlots = followedEvSlots(last, plan.rows, plan.cfg);
+  if (!evFixedSlots) return null;
+  const t0 = performance.now();
+  let result: HighsSolution;
+  try {
+    result = highs.solve(buildLP({ ...plan.cfg, ev: { ...plan.cfg.ev!, evFixedSlots } }), options);
+  } catch (err) {
+    highsPromise = undefined; // same recovery as solveWithPinnedHoldFallback
+    console.error('[calculate] solve with the last quarters for the car threw:', (err as Error).message);
+    return null;
+  }
+  const extraCost_cents = result.ObjectiveValue! - plan.result.ObjectiveValue!;
+  const isFollowed = result.Status === 'Optimal' && extraCost_cents <= EV_FOLLOW_MAX_COST_CENTS;
+  console.log(`[calculate] the car ${isFollowed ? 'stays with' : 'leaves'} the quarters of the last plan`, {
+    status: result.Status, extraCost_cents: roundPower(extraCost_cents), solveMs: Math.round(performance.now() - t0),
+  });
+  return isFollowed ? result : null;
+}
+
 /** The extended plan that replaces the firm-only one. */
 interface ExtendedPlan {
   cfg: SolverConfig;
@@ -778,7 +815,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
   // calibration. Rebuilding it here used to drop the last two on every
   // soc=mqtt plan.
   const solverInputs = await getSolverInputs({ readLiveSoc: readMqttSocForPlan, lastPlan });
-  const { timing, evState, evDeadlineMs, evOverdueDeadlineMs } = solverInputs;
+  const { timing, evState, evDeadlineMs, evOverdueDeadlineMs, followedPlan } = solverInputs;
   let { cfg, data, settings } = solverInputs;
 
   // A just-completed hold cycle solves like any rebalance-free plan
@@ -847,6 +884,18 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
     }
   }
 
+  if (followedPlan && cfg.ev && result.Status === 'Optimal') {
+    const options = extended?.plan
+      ? extendedSolveOptions({ firmObjective: extended.summary.firmObjective ?? NaN })
+      : solveOptionsFor(cfg);
+    const followed = solveFollowingLastPlan(await getHighsInstance(), followedPlan, { cfg, result, rows }, options);
+    if (followed) {
+      result = followed;
+      rows = attachOriginalPredictionValues(parseSolution(result, cfg, timing), data);
+      rebalanceWindow = extractRebalanceWindow(result.Columns ?? {}, cfg.rebalanceRemainingSlots ?? 0);
+    }
+  }
+
   const { perSlot, diagnostics } = mapRowsToDessV2(rows, cfg, {
     blockFeedInOnNegativePrices: settings.blockFeedInOnNegativePrices !== false,
     rebalanceWindow,
@@ -899,7 +948,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
 
   const rebalanceNudge = getRebalanceNudge(data);
 
-  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs, evOverdueDeadlineMs };
+  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs, evOverdueDeadlineMs, settings };
 
   // Only an Optimal solve may become the plan the hardware loops act on.
   // parseSolution has already rejected results with no usable solution; what

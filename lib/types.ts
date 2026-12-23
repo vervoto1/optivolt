@@ -119,6 +119,14 @@ export interface EvConfig {
    * the departure from it, so the deadline is resolved once per plan.
    */
   evDeadlineSlot?: number;
+  /**
+   * Slot 0 is a quarter in which the car was already charging as planned: it
+   * charges on until the quarter ends. Soft, so it never makes the LP infeasible,
+   * and void while slot 0 is masked (price limit).
+   */
+  evSlotBegun?: boolean;
+  /** The firm slots in which the car charges, all others excluded (see lib/ev-follow-plan.ts). Absent = free. */
+  evFixedSlots?: number[];
 }
 
 /**

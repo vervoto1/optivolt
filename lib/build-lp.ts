@@ -309,6 +309,7 @@ export function buildLP({
   const evTargetShortfall = 'ev_target_shortfall';
   const evOppBand        = 'ev_opp_band';
   const evOppBand2       = 'ev_opp_band2';
+  const evBegunShortfall = 'ev_begun_shortfall';
   const evTrans          = (t: number) => `ev_trans_${t}`;
   // EV charge-acceptance taper binary: 1 iff start-of-slot EV SoC >= threshold k.
   const evCvBin          = (k: number, t: number) => `ev_cv_${k}_${t}`;
@@ -413,6 +414,9 @@ export function buildLP({
     t >= evDepSlot ||
     (evApplyPriceLimit && importPrice[t] > evMaxPrice)
   );
+
+  // The running quarter was begun: charge on until it ends (not above the price limit).
+  const evSlotBegun = evActive && ev?.evSlotBegun === true && !evMaskedSlot(0);
 
   // Soft-constraint penalty magnitudes (c€ per Wh of shortfall / reward).
   // BIG_PENALTY must strictly exceed the largest achievable per-Wh saving from
@@ -541,6 +545,10 @@ export function buildLP({
   // per-slot loop).
   if (evHasDepConstraint) {
     objTerms.push(` + ${toNum(BIG_PENALTY)} ${evTargetShortfall}`);
+  }
+  if (evSlotBegun) {
+    // As much as missing the target by the energy of this quarter.
+    objTerms.push(` + ${toNum(BIG_PENALTY * evOneSlotMaxChargeWh)} ${evBegunShortfall}`);
   }
   if (evOppActive && evOppReward1 > 0) {
     objTerms.push(` - ${toNum(evOppReward1)} ${evOppBand}`);
@@ -862,6 +870,11 @@ export function buildLP({
       lines.push(` c_ev_target: ${evSocVar(evDepSlot - 1)} + ${evTargetShortfall} >= ${toNum(evTargetWh)}`);
     }
 
+    if (evSlotBegun) lines.push(` c_ev_begun: ${evOn(0)} + ${evBegunShortfall} >= 1`);
+    if (ev?.evFixedSlots) {
+      for (let t = 0; t < F; t++) lines.push(` c_ev_fixed_${t}: ${evOn(t)} = ${ev.evFixedSlots.includes(t) ? 1 : 0}`);
+    }
+
     // Minimum-SoC floor (soft, mask-exempt). Applied each slot up to departure;
     // FLOOR_PENALTY on the per-slot shortfall (objective) drives the floor to be
     // reached ASAP. Soft ⇒ never infeasible even when house-load balance / grid
@@ -976,6 +989,7 @@ export function buildLP({
   }
   // EV scalar bounds (target shortfall, opportunistic bands, contiguity vars).
   if (evHasDepConstraint) lines.push(` ${evTargetShortfall} >= 0`);
+  if (evSlotBegun) lines.push(` ${evBegunShortfall} >= 0`);
   if (evOppActive) {
     lines.push(` 0 <= ${evOppBand} <= ${toNum(evOppCapWh - evTargetWh)}`);
     if (evOppActive2) lines.push(` 0 <= ${evOppBand2} <= ${toNum(evOppCap2Wh - evOppCapWh)}`);
