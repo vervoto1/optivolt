@@ -717,6 +717,63 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     });
   });
 
+  describe('when the car is unplugged while a start is open', () => {
+    const plug = (plugConnected) => computeEvDecision.mockResolvedValue(decision({ plugConnected }));
+
+    beforeEach(async () => {
+      failing.add('turn_on');
+      wants(true);
+      await ticks(4); // the next repeat is due at minute 8
+    });
+
+    it('the start is forgotten: a charge somewhere else is not stopped', async () => {
+      plug(false);
+      await tick();
+      shown = 'on';
+      expect((await ticks(5)).status).toBe('contention');
+      expect(sent('turn_off')).toEqual([]);
+    });
+
+    it('also when the switch cannot be read at that moment', async () => {
+      plug(false);
+      fetchHaEntityState.mockRejectedValueOnce(new Error('HA down'));
+      await tick();
+      wants(false);
+      shown = 'on';
+      await ticks(3);
+      expect(sent('turn_off')).toEqual([]);
+    });
+
+    it('and plugged in again, the car is started without a wait', async () => {
+      plug(false);
+      await tick();
+      failing.clear();
+      wants(true);
+      await tick();
+      expect(sent('turn_on')).toEqual([1, 2, 4, 6]);
+    });
+
+    it('a stop that is open is not: it keeps its growing wait', async () => {
+      failing.clear();
+      shown = 'off';
+      await ticks(4); // the start works at minute 8
+      shown = 'on';
+      failing.add('turn_off');
+      plug(false);
+      await ticks(8);
+      expect(sent('turn_off')).toEqual([9, 10, 12, 16]);
+    });
+
+    it('but an unknown plug proves nothing: the start is still stopped', async () => {
+      plug(null);
+      expect((await tick()).status).toBe('plug_uncertain');
+      shown = 'on';
+      wants(false);
+      await tick();
+      expect(sent('turn_off')).toEqual([6]);
+    });
+  });
+
   it('a change by hand after a start that was taken as done is reported and not fought', async () => {
     failing.add('turn_on');
     wants(true);
@@ -751,6 +808,37 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     wants(false);
     await tick();
     expect(sent('turn_off')).toEqual([8]);
+  });
+
+  it('the current waits while a stop is open, so that the stop stays watched', async () => {
+    failing.add('set_value');
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await tick(); // the stop reached the car, but Home Assistant shows that late
+    failing.clear();
+    wants(true);
+    await ticks(6);
+    expect(log).toEqual([[1, 'turn_on'], [1, 'set_value'], [2, 'turn_off']]);
+    shown = 'off';
+    expect(await tick()).toMatchObject({ status: 'ok', commanded: { on: true, amps: 16 } });
+    expect(log.slice(3)).toEqual([[9, 'turn_on'], [9, 'set_value']]);
+  });
+
+  it('and is set once that stop can no longer show', async () => {
+    failing.add('set_value');
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await tick(); // the stop did not reach the car
+    failing.clear();
+    wants(true);
+    await ticks(30);
+    expect(log.slice(2)).toEqual([[2, 'turn_off'], [14, 'set_value']]);
   });
 
   it('a settings save starts afresh, without the wait of a command from before', async () => {

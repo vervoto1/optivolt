@@ -306,6 +306,8 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   if (decision.plugConnected === null) {
     return record({ status: 'plug_uncertain', mode: decision.mode, reason: 'plug status unavailable → no write', timestampMs: nowMs });
   }
+  // The car has left: when it charges next, that is not the start we sent here.
+  if (decision.plugConnected === false && openCommand?.value === true) openCommand = null;
 
   // Read the charger's observed state.
   let observedOn: boolean;
@@ -372,7 +374,9 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
       await sendCommand(settings, desired.on, shownOn, nowMs);
       wrote = true;
     }
-    if (settings.evChargerCurrentEntity && desired.on && desired.amps != null && desired.amps !== lastCommand.amps) {
+    // The current waits for a stop that is still open: it would take the place of that in openCommand.
+    const isSwitchOpen = typeof openCommand?.value === 'boolean';
+    if (settings.evChargerCurrentEntity && !isSwitchOpen && desired.on && desired.amps != null && desired.amps !== lastCommand.amps) {
       const held = heldBack(desired.amps);
       if (held) return held;
       await sendCommand(settings, desired.amps, shownOn, nowMs);
