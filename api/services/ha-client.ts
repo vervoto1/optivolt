@@ -24,6 +24,8 @@ export interface HaEntityState {
   attributes: Record<string, unknown>;
   last_changed: string;
   last_updated: string;
+  /** Who changed it. Both ids are empty when the integration saw the change by itself. */
+  context?: { user_id?: string | null; parent_id?: string | null };
 }
 
 interface FetchHaEntityStateOptions {

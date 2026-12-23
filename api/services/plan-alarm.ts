@@ -9,7 +9,7 @@
  */
 import type { Settings } from '../types.ts';
 import { getAutoCalculateHealth } from './auto-calculate.ts';
-import { callHaService } from './ha-client.ts';
+import { at, callHa as callHaFor, sendToPhone as sendToPhoneFor, type OwnerMessage } from './ha-notify.ts';
 import {
   loadPlanStatus, planStatusRecord, reportPlanFailed, savePlanStatus,
   type PlanAlarmReason, type PlanStatusRecord,
@@ -41,8 +41,6 @@ let intervalHandle: ReturnType<typeof setInterval> | null = null;
 let checking = false;
 /** The last settings that could be read: the alarm must keep working when the file is damaged. */
 let settings: Settings | null = null;
-/** Home Assistant calls that failed last time, to log a long outage once. */
-const failingCalls = new Set<string>();
 
 /** Start watching. Checks at once, so an add-on that keeps restarting still gets to raise the alarm. */
 export function startPlanAlarm(): void {
@@ -162,11 +160,6 @@ function endAlarm(status: PlanStatusRecord, { recovered }: { recovered: boolean 
 
 // ----------------------------- What it says -----------------------------
 
-/** Local time, e.g. `22 Dec, 14:05`. */
-function at(ms: number): string {
-  return new Date(ms).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
-
 function alarmText(status: PlanStatusRecord, reason: PlanAlarmReason, nowMs: number): { title: string; message: string } {
   if (reason === 'shortSchedule') {
     return {
@@ -239,32 +232,5 @@ async function updateNotifications(status: PlanStatusRecord, nowMs: number): Pro
   }
 }
 
-/**
- * Only used right after Home Assistant confirmed the notification or its
- * removal. A timeout then means a slow push service, not a lost message, so it
- * counts as sent: retrying would buzz the phone every minute.
- */
-function sendToPhone(service: string, text: { title: string; message: string }): Promise<boolean> {
-  return callHa('phone message', service, text, { timeoutIsSent: true });
-}
-
-async function callHa(
-  what: string, service: string, data: Record<string, unknown>, { timeoutIsSent = false } = {},
-): Promise<boolean> {
-  const [domain, name] = service.split('.');
-  try {
-    await callHaService({ haUrl: settings?.haUrl ?? '', haToken: settings?.haToken ?? '', domain, service: name, data });
-  } catch (err) {
-    const { name: errorName, message } = err as Error;
-    if (!(timeoutIsSent && errorName === 'TimeoutError')) {
-      if (!failingCalls.has(what)) {
-        failingCalls.add(what);
-        // A fetch error can quote the URL, which may hold credentials.
-        console.warn(`[plan-alarm] ${what} not delivered, retrying every minute: ${message.replace(/\w+:\/\/\S+/g, '<url>')}`);
-      }
-      return false;
-    }
-  }
-  if (failingCalls.delete(what)) console.log(`[plan-alarm] ${what} delivered after all`);
-  return true;
-}
+const callHa = (what: string, service: string, data: object) => callHaFor(settings, 'plan-alarm', what, service, data);
+const sendToPhone = (service: string, text: OwnerMessage) => sendToPhoneFor(settings, 'plan-alarm', service, text);

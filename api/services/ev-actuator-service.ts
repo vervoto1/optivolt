@@ -2,6 +2,8 @@ import type { Settings } from '../types.ts';
 import { loadSettings } from './settings-store.ts';
 import { fetchHaEntityState, callHaService } from './ha-client.ts';
 import { computeEvDecision, type EvDecision, type EvDecisionMode } from './ev-decision-service.ts';
+import { updateEvAlarm } from './ev-alarm.ts';
+import { at, type OwnerMessage } from './ha-notify.ts';
 import { getLastPlan, planAndMaybeWrite, type ComputePlanResult } from './planner-service.ts';
 import { resolveEvMode } from './ev-mode.ts';
 
@@ -16,6 +18,8 @@ import { resolveEvMode } from './ev-mode.ts';
  *    next tick, and a repeat goes out after a growing wait (see OpenCommand)
  *  - fail-safe: NO charger write on any uncertainty (HA error, no/stale plan,
  *    uncertain plug). The charger holds its last physical state.
+ *  - a charge of ours that stops by itself is started again once per planned block; when
+ *    that does not help, the owner is told (see checkOwnCharge)
  *  - clean startup: tick 1 seeds lastCommand from the observed state and writes
  *    nothing (no blip); tick 2+ apply normal idempotent writes.
  *  - single owner: contention is detected (observed diverges from commanded) and
@@ -34,6 +38,16 @@ export type ActuationStatus =
   | 'error'
   | 'never_run';
 
+/** The new start of a charge of ours that had stopped by itself. */
+export interface NewStart {
+  /** Since when the switch showed "off". The car can have stopped ten minutes earlier. */
+  stoppedAtMs: number;
+  /** The last try. */
+  sentAtMs: number;
+  tries: number;
+  outcome: 'charging' | 'refused' | 'stopped_again';
+}
+
 export interface ActuationRecord {
   status: ActuationStatus;
   mode: EvDecisionMode | null;
@@ -44,6 +58,8 @@ export interface ActuationRecord {
   reason: string;
   error: string | null;
   contentionCount: number;
+  /** The last one; it stays after the planned block. */
+  newStart: NewStart | null;
   timestampMs: number;
 }
 
@@ -54,6 +70,14 @@ const REPLAN_MIN_INTERVAL_MS = 5 * 60_000;
 const COMMAND_TIMEOUT_MS = 60_000;
 /** A change that the car made shows in Home Assistant within ten minutes, plus the call itself. */
 const CHANGE_SHOWN_MS = 12 * 60_000;
+/**
+ * How long the switch must show "off" before a charge of ours has stopped by itself: five minutes, half
+ * a minute short so that the tick it falls on is not missed. By then a new plan, made every five minutes,
+ * has seen the level that came with that "off" and still wants to charge.
+ */
+const STOPPED_AFTER_MS = 4.5 * 60_000;
+/** The tries take seven minutes. With the wait after the last one Home Assistant has looked at the car once more. */
+const NEW_START_TRIES = 4;
 
 /** Our last command, while its outcome is unknown: the call timed out or failed. */
 interface OpenCommand {
@@ -74,13 +98,17 @@ let openCommand: OpenCommand | null = null;
 let isSending = false;
 // A boot seed is a guess when the switch showed nothing. Up to this time a charge of our own can still turn up.
 let seedUnsureUntilMs = 0;
+/** The planned block that is going on: every tick without a break on which the car should charge. */
+const newBlock = () => ({ offSinceMs: null as number | null, isStoppedByHand: false, newStart: null as NewStart | null });
+let block = newBlock();
+let lastNewStart: NewStart | null = null;
 let contentionCount = 0;
 let errorCount = 0;
 let lastReplanAtMs = 0;
 let lastDecisionMode: EvDecisionMode | null = null;
 let lastActuation: ActuationRecord = {
   status: 'never_run', mode: null, desired: null, commanded: null, observed: null,
-  wrote: false, reason: 'actuator has not run', error: null, contentionCount: 0, timestampMs: 0,
+  wrote: false, reason: 'actuator has not run', error: null, contentionCount: 0, newStart: null, timestampMs: 0,
 };
 
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -94,13 +122,15 @@ export function getLastActuation(): ActuationRecord {
 export function resetEvActuatorState(): void {
   lastCommand = null;
   openCommand = null;
+  block = newBlock();
+  lastNewStart = null;
   contentionCount = 0;
   errorCount = 0;
   lastReplanAtMs = 0;
   lastDecisionMode = null;
   lastActuation = {
     status: 'never_run', mode: null, desired: null, commanded: null, observed: null,
-    wrote: false, reason: 'actuator has not run', error: null, contentionCount: 0, timestampMs: 0,
+    wrote: false, reason: 'actuator has not run', error: null, contentionCount: 0, newStart: null, timestampMs: 0,
   };
 }
 
@@ -111,7 +141,7 @@ function msg(err: unknown): string {
 function record(rec: Partial<ActuationRecord> & { status: ActuationStatus; reason: string; timestampMs: number }): ActuationRecord {
   lastActuation = {
     mode: null, desired: null, commanded: lastCommand, observed: null, wrote: false,
-    error: null, contentionCount, ...rec,
+    error: null, contentionCount, newStart: lastNewStart, ...rec,
   };
   return lastActuation;
 }
@@ -166,7 +196,8 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
   } finally {
     isSending = false;
   }
-  openCommand = null;
+  // A new start that was not answered can still take effect after this stop: it stays watched.
+  if (value || openCommand?.value !== true) openCommand = null;
   // A switch command leaves the current to be set again.
   lastCommand = typeof value === 'number' ? { on: true, amps: value } : { on: value, amps: null };
 }
@@ -191,6 +222,70 @@ function settleOpenCommand(shownOn: boolean | null, wantsOn: boolean, nowMs: num
     // Wanted again later, it is a new command: that must not wait for the repeat of this one.
     if (!isWanted) Object.assign(openCommand, { sent: 0, nextSendAtMs: 0 });
   }
+}
+
+/**
+ * Look whether a charge of ours has stopped by itself, or was stopped outside Home Assistant, which looks
+ * the same. 'start': the one new start of this block is due, or its repeat. 'failed': it did not help.
+ * lastCommand stays "on" all the while, so a stop that the plan wants goes out at once.
+ */
+function checkOwnCharge(decision: EvDecision, shownOn: boolean | null, isByHand: boolean, offSinceMs: number | null, nowMs: number): 'start' | 'failed' | null {
+  if (!decision.is_charging) {
+    block = newBlock();
+    return null;
+  }
+  if (shownOn === true) {
+    block.isStoppedByHand = false;
+    if (block.newStart) block.newStart.outcome = 'charging';
+  }
+  if (shownOn !== false || !lastCommand?.on) return null;
+
+  block.offSinceMs = offSinceMs ?? nowMs;
+  block.isStoppedByHand ||= isByHand;
+  // At its own limit the car stops by itself, and the level can read one below that.
+  if (block.isStoppedByHand || !isBelowTarget(decision, 1) || nowMs - block.offSinceMs < STOPPED_AFTER_MS) return null;
+
+  const { newStart } = block;
+  if (!newStart || isSending) return 'start'; // heldBack() keeps it back while a command is on its way
+  if (openCommand?.value === true) {
+    if (newStart.tries < NEW_START_TRIES) return 'start'; // and until its next try is due
+    return nowMs < openCommand.nextSendAtMs ? null : 'failed'; // the last try can still show
+  }
+  newStart.outcome = 'stopped_again';
+  return 'failed';
+}
+
+/** More than `margin_percent` below the target. False when the level is unknown. */
+function isBelowTarget({ liveSoc_percent, targetSoc_percent }: EvDecision, margin_percent: number): boolean {
+  return liveSoc_percent != null && liveSoc_percent < targetSoc_percent - margin_percent;
+}
+
+async function startAgain(settings: Settings, nowMs: number): Promise<void> {
+  const own = block;
+  const { stoppedAtMs, tries } = own.newStart ?? { stoppedAtMs: own.offSinceMs!, tries: 0 };
+  const newStart: NewStart = { stoppedAtMs, sentAtMs: nowMs, tries: tries + 1, outcome: 'refused' };
+  own.newStart = lastNewStart = newStart;
+  console.warn(`[ev-actuator] the car stopped charging, not told by OptiVolt; seen at ${at(stoppedAtMs)} → starting it again (try ${newStart.tries})`);
+  await sendCommand(settings, true, false, nowMs);
+  newStart.outcome = 'charging';
+  own.offSinceMs = null;
+  contentionCount = 0;
+}
+
+function stoppedMessage({ stoppedAtMs, sentAtMs, tries, outcome }: NewStart, decision: EvDecision): OwnerMessage {
+  return {
+    title: 'OptiVolt: the car has stopped charging',
+    message: [
+      `The car stopped charging at about ${at(stoppedAtMs)}, and OptiVolt had not asked for that.`,
+      outcome === 'refused'
+        ? `OptiVolt tried ${tries} times to start it again, but the start was refused.`
+        : `OptiVolt started it again at ${at(sentAtMs)}, but it stopped again.`,
+      `It is at ${decision.liveSoc_percent} % and should get to ${decision.targetSoc_percent} %.`,
+      'OptiVolt does not try again before the next planned block.',
+      "You can start the charge in the car's app, or on OptiVolt's EV tab: press Stop and then Auto.",
+      'If that does not help, check the plug, the wall charger and the charge limit in the car.',
+    ].join(' '),
+  };
 }
 
 function clampAmps(settings: Settings, amps: number): number {
@@ -267,6 +362,9 @@ async function failSafe(settings: Settings, reason: string, err: unknown, nowMs:
 
 /** Run one actuator control tick. Never throws. */
 export async function runActuatorTick(nowMs: number = Date.now()): Promise<ActuationRecord> {
+  // A tick that does not get to see the switch breaks the time that it has shown "off" in a row.
+  const { offSinceMs } = block;
+  block.offSinceMs = null;
   let settings: Settings;
   try {
     settings = await loadSettings();
@@ -276,9 +374,11 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
 
   // Actuation only runs when EV charging is enabled (native planning mode).
   if (resolveEvMode(settings) !== 'native' || !settings.evActuationEnabled) {
+    void updateEvAlarm(settings, 'over');
     return record({ status: 'disabled', reason: 'actuation disabled', timestampMs: nowMs });
   }
   if (settings.evActuationPaused) {
+    void updateEvAlarm(settings, 'over');
     return record({ status: 'paused', reason: 'actuation paused by user', timestampMs: nowMs });
   }
   if (!settings.evChargerSwitchEntity) {
@@ -312,10 +412,13 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   // Read the charger's observed state.
   let observedOn: boolean;
   let shownOn: boolean | null;
+  let isByHand: boolean;
   try {
     const s = await fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: settings.evChargerSwitchEntity });
     observedOn = interpretSwitch(s.state);
     shownOn = shownState(s.state);
+    // An "off" of OptiVolt itself has this too, but after that lastCommand is no longer "on".
+    isByHand = Boolean(s.context?.user_id);
   } catch (err) {
     return failSafe(settings, 'charger state read failed', err, nowMs);
   }
@@ -340,6 +443,11 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   // Stop was pressed: then it does not matter who started the charge.
   if (decision.mode === 'manual_stop' && openCommand?.value === true) openCommand.provenFromMs = 0;
   settleOpenCommand(shownOn, desired.on, nowMs);
+
+  const ownCharge = checkOwnCharge(decision, shownOn, isByHand, offSinceMs, nowMs);
+  const isOver = shownOn === true || decision.plugConnected === false
+    || (decision.liveSoc_percent != null && !isBelowTarget(decision, 2));
+  void updateEvAlarm(settings, isOver ? 'over' : ownCharge === 'failed' ? stoppedMessage(block.newStart!, decision) : null);
 
   // Single-owner contention: observed diverges from what we last commanded.
   if (observedOn !== lastCommand.on) {
@@ -368,10 +476,11 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   // amps write then throws, the on/off we actually issued is still recorded.
   let wrote = false;
   try {
-    if (desired.on !== lastCommand.on) {
+    if (desired.on !== lastCommand.on || ownCharge === 'start') {
       const held = heldBack(desired.on);
       if (held) return held;
-      await sendCommand(settings, desired.on, shownOn, nowMs);
+      if (ownCharge === 'start') await startAgain(settings, nowMs);
+      else await sendCommand(settings, desired.on, shownOn, nowMs);
       wrote = true;
     }
     // The current waits for a stop that is still open: it would take the place of that in openCommand.
@@ -411,7 +520,10 @@ async function tickGuarded(): Promise<void> {
 export function startEvActuator(settings: Settings): void {
   const wasRunning = intervalHandle !== null;
   stopEvActuator();
-  if (!settings.evActuationEnabled) return;
+  if (!settings.evActuationEnabled) {
+    void updateEvAlarm(settings, 'over');
+    return;
+  }
   // Reset ownership state only on a genuine (re)enable — NOT on every settings
   // save. Resetting wipes lastCommand → the next tick re-seeds and skips a write,
   // and a reset racing a mid-flight tick (the ticking guard does not cover reset)
