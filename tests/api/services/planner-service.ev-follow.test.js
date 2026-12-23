@@ -178,6 +178,12 @@ describe('a quarter that was begun is finished', () => {
     expect(quarters(jumped).length).toBeLessThan(13);
   });
 
+  it('takes a reading for ten minutes old at most: the car reports that often', async () => {
+    await plan(at(1, 0), 50);
+    const p = await plan(at(1, 16), 50, at(0, 0));
+    expect(p.cfg.ev.evInitialSoc_percent).toBeCloseTo(50 + PER_SLOT * 9 / 15 - 0.5, 2);
+  });
+
   it('ends at the target, so that the charger still stops there', async () => {
     expect(quarters(await plan(at(1, 0), 75))).toEqual(['01:00', '01:15']);
     // 79 % was read nine minutes before 01:15, so by the plan it is past 80 % there.

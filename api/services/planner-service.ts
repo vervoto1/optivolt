@@ -623,8 +623,9 @@ async function recordRebalanceProgress(
 
 /**
  * What staying with the last plan's quarters for the car may cost (cents, for the
- * whole plan). A solve may itself be 0.5 % off the best plan, which is 1 to 3
- * cents here, so a smaller difference says nothing.
+ * whole plan). Each of the two solves may stop a little from the best plan (see
+ * solve-options.ts), so with quarters that cost the same they still differ by up
+ * to some 2.5 cents, either way. Above this limit moving saves real money.
  */
 const EV_FOLLOW_MAX_COST_CENTS = 3;
 

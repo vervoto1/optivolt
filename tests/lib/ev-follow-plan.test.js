@@ -76,6 +76,12 @@ describe('followedEvSlots', () => {
     expect(follow([4, 5, 6, 10, 11, 12], [4, 5, 10, 11, 12], { price })).toEqual([4, 5, 10, 11, 12]);
   });
 
+  it('makes no hole in a block, not even at its dearest quarter', () => {
+    const price = [...FLAT];
+    price[5] = 22;
+    expect(follow([4, 5, 6, 10, 11, 12], [4, 6, 10, 11, 12], { price })).toEqual([4, 5, 6, 10, 11]);
+  });
+
   it('never drops the running quarter', () => {
     const price = [...FLAT];
     price[0] = 60;
@@ -100,6 +106,8 @@ describe('followedEvSlots', () => {
     price[3] = 41;
     price[7] = 40;
     expect(follow([4, 5, 6], [4, 5, 6, 12], { price, ev: { evApplyPriceLimit: true, evMaxPrice_cents_per_kWh: 40 } })).toEqual([4, 5, 6, 7]);
+    price[7] = 41;
+    expect(follow([4, 5, 6], [4, 5, 6, 12], { price, ev: { evApplyPriceLimit: true, evMaxPrice_cents_per_kWh: 40 } })).toBeNull();
     expect(follow([1, 2], [1, 2, 0], { forecast: [3, 4] })).toBeNull();
   });
 
