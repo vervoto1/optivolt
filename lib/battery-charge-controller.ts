@@ -161,27 +161,33 @@ export interface OpenRaise {
   changedAt: string | undefined;
   /** How many times this raise was sent. */
   sent: number;
-  /** A tick after the raise still read the old value. */
+  /** A tick after the raise, or after an earlier try of it, still read the old value. */
   stood: boolean;
-  /** Taken for lost, whatever `last_changed` says after an outage. */
+  /** Taken for lost, whatever `last_changed` says. */
   lost: boolean;
 }
 
 /**
  * Judge an open raise by a later reading of the register. Returns null once it is not ours to
  * repeat: the register followed, somebody set another value, or it changed and came back to
- * the old value unseen. In that last case the raise may have arrived and been lowered by
- * another owner, which must not be undone. As long as the register stands still that can still
- * happen, so only the reading at the moment the repeat is due decides. An outage (null) resets
- * `last_changed`: a raise that had not been followed before it is taken for lost.
+ * the old value before anybody looked. In that last case the raise may have arrived and been
+ * lowered by another owner, which must not be undone. As long as the register stands still that
+ * can still happen, so only the reading at the moment the repeat is due decides.
+ *
+ * An outage resets `last_changed`, also one that no tick has seen. So a raise that was seen not
+ * to be followed is taken for lost when the register is away (null), or when it still reads the
+ * old value once `isMinuteOver`: more than the minute that a raise can take to show.
  */
-export function checkRaise(raise: OpenRaise, registerA: number | null, changedAt: string | undefined): OpenRaise | null {
+export function checkRaise(
+  raise: OpenRaise, registerA: number | null, changedAt: string | undefined, isMinuteOver: boolean,
+): OpenRaise | null {
   if (registerA === null) {
     raise.lost ||= raise.stood;
     return raise;
   }
   if (registerA !== raise.registerA) return null;
-  if (changedAt !== raise.changedAt && !raise.lost) return null;
+  if (raise.stood && isMinuteOver) raise.lost = true;
+  if (changedAt !== raise.changedAt && !raise.stood && !raise.lost) return null;
   raise.stood = true;
   return raise;
 }

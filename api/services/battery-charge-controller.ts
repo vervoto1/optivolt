@@ -103,7 +103,8 @@ const MAX_PLAUSIBLE_CELL_V = 4.5;
 const RELEASE_CHECK_MS = 30_000;
 /**
  * The Victron integration holds a new value back for up to a minute when it passed one on in the
- * 10 s before (its own refresh every three minutes counts too). `last_changed` is when it showed it.
+ * 10 s before (its own refresh every three minutes counts too). `last_changed` is when it showed it,
+ * or when the entity came back from an outage.
  */
 const SHOWN_LATE_MS = 60_000;
 /** After this long a command has been shown or is lost: well beyond that minute. */
@@ -124,10 +125,6 @@ interface ChargeRelease extends ChargeReleaseRecord {
   /** The last tick of the live loop, which may still be writing. */
   lastTick: Promise<void> | null;
   sent: number;
-  /** `last_changed` of the reading our last write went over; null when nothing can be concluded from it. */
-  wroteOverChange: string | undefined | null;
-  /** The register left that reading and came back to it: somebody else set it. */
-  isSetBack: boolean;
   nextSendAtMs: number;
   nextCheckAtMs: number;
   registerA: number | null;
@@ -431,11 +428,13 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
     }
   }
   if (observedRung !== null) unconfirmedWrite = false;
-  if (openRaise) openRaise = checkRaise(openRaise, observedLevel, changedAt);
+  if (openRaise) openRaise = checkRaise(openRaise, observedLevel, changedAt, nowMs - lastChangeMs > SHOWN_LATE_MS);
+  // Within that minute a new last_changed leaves open what happened.
+  const isUnclear = openRaise !== null && observedLevel !== null && !openRaise.lost && changedAt !== openRaise.changedAt;
 
   // A raise that the register does not follow: decide again from the rung it started from, after
   // a growing wait.
-  const unfollowedRaise = openRaise && !cfg.dryRun && maxCellVoltage < cfg.restoreVoltage ? openRaise : null;
+  const unfollowedRaise = openRaise && !isUnclear && !cfg.dryRun && maxCellVoltage < cfg.restoreVoltage ? openRaise : null;
   const dwellMs = Math.max(cfg.stabilizationSeconds * 1000, unfollowedRaise ? repeatAfterMs(unfollowedRaise.sent) : 0);
   const dwellElapsed = (nowMs - lastChangeMs) >= dwellMs;
   // Not seeded here means emergency with an unreadable register: assume no limit.
@@ -526,7 +525,8 @@ export async function runBatteryChargeTick(nowMs: number = Date.now(), settingsO
   openRaise = null;
   if (observedLevel !== null && observedA !== null && observedA < decision.level) {
     const raise: OpenRaise = {
-      fromLevel: currentLevel, registerA: observedLevel, changedAt, sent: unfollowedRaise?.sent ?? 1, stood: false, lost: false,
+      fromLevel: currentLevel, registerA: observedLevel, changedAt,
+      sent: unfollowedRaise?.sent ?? 1, stood: unfollowedRaise !== null, lost: false,
     };
     openRaise = raise;
     void lookAfterRaise(raise, settings, currentEntity);
@@ -585,8 +585,7 @@ function openRelease(previousSettings: Settings, previousCfg: BatteryChargeContr
 
 function newRelease(saved: ChargeReleaseRecord): ChargeRelease {
   return {
-    ...saved, lastTick: null, sent: 0, wroteOverChange: null, isSetBack: false,
-    nextSendAtMs: 0, nextCheckAtMs: 0, registerA: null, reason: NOT_CHECKED_YET,
+    ...saved, lastTick: null, sent: 0, nextSendAtMs: 0, nextCheckAtMs: 0, registerA: null, reason: NOT_CHECKED_YET,
   };
 }
 
@@ -656,12 +655,10 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
   // The packs on every check, also while the register is away: a pack that goes high and
   // then missing in that time still has to hold the current down.
   const packs = await readPacks(settings, voltageSources(settings, cfg));
-  const { level, changedAt, error } = await readRegister(settings, r.register);
+  const { level, error } = await readRegister(settings, r.register);
   if (isStopped()) return;
   r.registerA = level;
   if (level === null) {
-    // After an outage last_changed says nothing about our write any more: giving back comes first.
-    r.wroteOverChange = null;
     return waitFor(error === null
       ? 'the charge-current register is unavailable'
       : `the charge-current register cannot be read (${error})`);
@@ -679,12 +676,9 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
   }
   if (leftA.length < r.leftA.length) {
     // One of our own levels arrived. A restart has to know as well that the ones before it are gone.
-    Object.assign(r, { leftA, wroteOverChange: r.wroteOverChange === null ? null : changedAt, savedAtMs: 0 });
+    Object.assign(r, { leftA, savedAtMs: 0 });
     saveRecordIfDue(r);
-  } else if (r.wroteOverChange !== null && changedAt !== r.wroteOverChange && !isSettled()) {
-    r.isSetBack = true;
   }
-  if (r.isSetBack) return waitFor(`${level}A again after ${topA}A was sent, so somebody else set it`);
 
   const held = releaseHeldBy(packs, cfg.restoreVoltage);
   if (held !== null) return waitFor(held);
@@ -693,7 +687,6 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
   // Counted before the call, so a save during it cannot send the same again.
   r.sent += 1;
   r.nextSendAtMs = Date.now() + repeatAfterMs(r.sent);
-  r.wroteOverChange = changedAt;
   if (r.leftA.at(-1) !== topA) r.leftA = [...r.leftA, topA];
   noteSent();
   waitFor(`${topA}A sent, waiting for the register to follow`, repeatAfterMs(1));
@@ -701,8 +694,6 @@ async function checkRelease(r: ChargeRelease, isStopped: () => boolean): Promise
     await writeRegister(settings, r.register, topA);
     lastWriteAtMs = Date.now();
     console.info(`[battery-charge-controller] ${cfg.enabled ? 'dry-run' : 'disabled'}: charge current restored ${level}A → ${topA}A (top rung), not confirmed yet`);
-    // Home Assistant ignores a call to an entity that is unavailable, even for a moment.
-    if ((await readRegister(settings, r.register)).level === null) r.wroteOverChange = null;
   } catch (err) {
     r.reason = `${topA}A could not be sent (${msg(err)})`;
     console.warn(`[battery-charge-controller] restoring the top rung (${topA}A) failed: ${msg(err)}; will retry`);

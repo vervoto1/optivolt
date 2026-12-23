@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.92 - 2026-12-23
+
+**After the update**
+
+- **Nothing to do.** No setting changes.
+- **OptiVolt now really stops the car at the end of a planned block and starts it for the next one.** Until now most starts were not recognised, so the car charged on to its own limit, whatever the plan said.
+  - **It can start and stop more often than the plan seems to ask for.** In a simulation of 220 nights the car started 3 times a night on average and 10 times at worst, where the plan had 2 blocks; with 0.7.91 it was 1.5 times. It still reached its target.
+  - The reason is the plan, which is made again every 5 minutes and changes its mind about the running quarter of an hour. That is not changed in this version.
+
+**Car**
+
+- **A start that the car answers slowly counts as given.** Home Assistant wakes a sleeping car before it passes the start on, which takes up to half a minute. OptiVolt gave up after 10 s and didn't see that the car had started. It then sent the start again every minute, 59 times in one night, never set the charge current and would never have sent the stop.
+  - Commands to the charger now get 60 s. All other calls to Home Assistant keep their 10 s.
+  - After a command that failed or timed out, OptiVolt looks at the charger's switch on the next tick. If it shows what was asked, the command counts as given: no repeat, the current is set, and the stop goes out when the plan wants it.
+  - A switch that showed the same before the command proves nothing for 12 minutes, because a sleeping car keeps its last state. Nor does `unknown` or `unavailable`.
+- **A command that keeps failing is no longer sent every minute.** The repeats come after 1, 2, 4 and then every 5 minutes, so a car or a Home Assistant that comes back is started within about 5 minutes. A stop or start that the plan newly wants never waits for that. `GET /ev/actuation` says what failed and when the next try is.
+- **The Charge and Stop buttons no longer send a second start** while the first one is still on its way.
+- Switching the car on or off by hand works as before: after a command that worked, OptiVolt reports `contention` and leaves it alone.
+
+**Battery**
+
+- **The charge current comes back after a short loss of the link to the inverter.** If the link dropped for a few seconds just as the current was given back or raised, the old value came back with a new time stamp. OptiVolt took that for somebody else's value and wrote nothing any more: the battery stayed at 0 A with the limiter off, or at 180 A with it on.
+  - With the limiter off or in dry run, the time stamp no longer counts. The current is given back whenever the register reads a value the limiter left.
+  - With the limiter on, a step up that the register was seen not to follow is sent again once a minute has passed, under the same rules as any step up.
+  - **To keep the current low by hand, set a value that is none of the limiter's levels,** such as 30 A. A level the limiter left looks like its own and is raised once every pack is below the restore voltage. 0.7.91 promised to recognise that, but forgot it at the next restart.
+
 ## 0.7.91 - 2026-12-22
 
 **After the update**
@@ -12,7 +38,7 @@
 - **And the current does come back.** The one write at the switch-off was lost when the register was unavailable at that moment, and the battery stayed at 0 A. OptiVolt now reads the register back and tries again until it follows, after 5, 10, 20 seconds and so on, up to an hour.
   - It stops when the register is at the top level, or when somebody else sets another value than the limiter left. Until then it writes nothing but the top level.
   - Home Assistant can show the register up to a minute late, because the Victron integration holds values back. If you switch the limiter off right after a step down, the register still reads the old 400 A. OptiVolt waits until the step shows, or ten minutes when it got lost, and gives the current back after that. The status says so meanwhile.
-  - If the old value is back right after the 400 A was sent, somebody else set it: OptiVolt doesn't write over it, and the status says so.
+  - If the old value is back right after the 400 A was sent, somebody else set it: OptiVolt doesn't write over it, and the status says so. (Correction: only until the next restart, and a short loss of the link to the inverter looked the same. 0.7.92 drops this rule.)
   - A full battery can take hours to get below the restore voltage. The wait survives settings saves and restarts, including an update of the add-on (`battery-charge-release.json` in the data directory). A record that is damaged or has not been touched for a week is ignored.
   - Switching the limiter on again ends the wait; the limiter then raises the current itself, step by step.
   - The status line on **Settings → Battery** and `GET /battery` (new field `release`) say that the current is still limited and why: which pack, or that the register can't be read. Also while the limiter is off.

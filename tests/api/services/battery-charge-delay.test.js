@@ -485,6 +485,90 @@ describe('a 400 A of the release that gets lost', () => {
   });
 });
 
+describe('the link to the inverter drops for a moment just as the current is raised', () => {
+  // Calls get a 200 and are lost. Home Assistant notices `noticedS` after the first that the link is gone;
+  // the entity is away for `awayS` and comes back at the old value, with a new last_changed.
+  const blip = async (noticedS, awayS) => {
+    ha.loseNext = Infinity;
+    const n = ha.writes.length;
+    while (ha.writes.length === n) await seconds(1);
+    expect(ha.writes.at(-1)).toMatchObject({ value: 400, applied: false });
+    await seconds(noticedS);
+    ha.available = false;
+    await seconds(awayS);
+    Object.assign(ha, { available: true, loseNext: 0 });
+  };
+  const BLIPS = [12, 17, 23, 26, 38, 45, 59, 75].flatMap(noticedS => [1, 3, 12].map(awayS => [noticedS, awayS]));
+
+  it.each(BLIPS)('switched off: the current comes back (noticed after %s s, away for %s s)', async (noticedS, awayS) => {
+    house({}, 20);
+    await restart();
+    await seconds(700);
+    ha.a = 3.66;
+    while (ha.registerA !== 0) await seconds(1);
+    await shownWithin(0);
+    await save(OFF);
+    await seconds(30);
+    ha.a = 3.3;
+    await blip(noticedS, awayS);
+    await seconds(180);
+    expect(ha.registerA).toBe(400);
+    expect(status().release).toBeNull();
+  });
+
+  it.each(BLIPS)('live: the last step up is sent again (noticed after %s s, away for %s s)', async (noticedS, awayS) => {
+    house({ registerA: 180, a: 3.45 }, 20);
+    await restart();
+    await seconds(700);
+    ha.a = 3.3;
+    await blip(noticedS, awayS);
+    await seconds(180);
+    expect(ha.registerA).toBe(400);
+    expect(status()).toMatchObject({ status: 'ok', reason: 'at_max' });
+  });
+
+  it('live: not before a minute is over, and not while a pack is high', async () => {
+    house({ registerA: 180, a: 3.45 }, 20);
+    await restart();
+    await seconds(700);
+    ha.a = 3.3;
+    ha.loseNext = 1;
+    while (ha.writes.length === 0) await seconds(1);
+    await seconds(12);
+    ha.available = false;
+    await seconds(1);
+    ha.available = true;
+    await seconds(47);
+    expect(ha.values()).toEqual([400]);
+    ha.b = 3.4;
+    await seconds(HOUR_S);
+    expect(ha.values()).toEqual([400]);
+    ha.b = 3.39;
+    await seconds(10);
+    expect(ha.values()).toEqual([400, 400]);
+    expect(ha.registerA).toBe(400);
+  });
+
+  it('live: also long after the call, while a pack held the repeat back', async () => {
+    house({ registerA: 180, a: 3.45 }, 20);
+    await restart();
+    await seconds(700);
+    ha.a = 3.3;
+    ha.loseNext = 1;
+    while (ha.writes.length === 0) await seconds(1);
+    ha.a = 3.45;
+    await seconds(HOUR_S);
+    ha.available = false;
+    await seconds(1);
+    ha.available = true;
+    await seconds(20);
+    ha.a = 3.3;
+    await seconds(20);
+    expect(ha.values()).toEqual([400, 400]);
+    expect(ha.registerA).toBe(400);
+  });
+});
+
 describe('a settings save at the end of the first minute', () => {
   it('does not lose what an earlier process sent', async () => {
     house({}, 0);
@@ -562,23 +646,30 @@ describe('somebody else\'s value', () => {
     expect(ha.values()).toEqual([180, 50]);
   });
 
-  it('the old value, put back right after the 400 A was shown, is not written over, and the status says so', async () => {
+  it('the old value, put back right after the 400 A was shown, looks like the limiter\'s own and is raised again', async () => {
     await leftAt50();
     await seconds(HOUR_S);
     ha.a = 3.3;
     while (ha.registerA !== 400) await seconds(1);
     await shownWithin(400);
-    // Back before the next look: on the inverter, or in Home Assistant itself.
+    // Back before the next look: a link to the inverter that dropped for a moment looks the same.
     limiter.stopBatteryChargeController();
     ha.registerA = 50;
     await shownWithin(50);
     limiter.startBatteryChargeController(limiterSettings(OFF));
-    ha.writes.length = 0;
-    await seconds(2 * HOUR_S);
-    expect(ha.writes).toEqual([]);
-    expect(status().release).toMatchObject({ registerA: 50, reason: '50A again after 400A was sent, so somebody else set it' });
-    ha.registerA = 100;
     await seconds(120);
+    expect(ha.registerA).toBe(400);
+    expect(status().release).toBeNull();
+  });
+
+  it('another value, put there right after the 400 A was shown, is left alone', async () => {
+    await leftAt50();
+    ha.a = 3.3;
+    while (ha.registerA !== 400) await seconds(1);
+    ha.registerA = 100;
+    ha.writes.length = 0;
+    await seconds(HOUR_S);
+    expect(ha.writes).toEqual([]);
     expect(status().release).toBeNull();
   });
 

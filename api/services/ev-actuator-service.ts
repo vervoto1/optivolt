@@ -12,6 +12,8 @@ import { resolveEvMode } from './ev-mode.ts';
  *
  * Safety properties (see the EV native-charging plan):
  *  - idempotent: only writes when the desired state differs from the last command
+ *  - a command that failed or timed out may still have worked: the switch tells at the
+ *    next tick, and a repeat goes out after a growing wait (see OpenCommand)
  *  - fail-safe: NO charger write on any uncertainty (HA error, no/stale plan,
  *    uncertain plug). The charger holds its last physical state.
  *  - clean startup: tick 1 seeds lastCommand from the observed state and writes
@@ -48,9 +50,31 @@ export interface ActuationRecord {
 const CONTENTION_THRESHOLD = 3;
 const ERROR_STOP_THRESHOLD = 3;
 const REPLAN_MIN_INTERVAL_MS = 5 * 60_000;
+/** Home Assistant first wakes a sleeping car, which takes about 30 s at worst, and then sends the command. */
+const COMMAND_TIMEOUT_MS = 60_000;
+/** A change that the car made shows in Home Assistant within ten minutes, plus the call itself. */
+const CHANGE_SHOWN_MS = 12 * 60_000;
+
+/** Our last command, while its outcome is unknown: the call timed out or failed. */
+interface OpenCommand {
+  /** On, off, or the charge current (A). */
+  value: boolean | number;
+  error: string;
+  sent: number;
+  sentAtMs: number;
+  nextSendAtMs: number;
+  /**
+   * From when on a switch that shows `value` proves it. Later than at once when it showed that
+   * before the command as well: a sleeping car keeps its last state.
+   */
+  provenFromMs: number;
+}
 
 // In-memory single-owner state. lastCommand === null means "not yet boot-seeded".
 let lastCommand: { on: boolean; amps: number | null } | null = null;
+let openCommand: OpenCommand | null = null;
+// A command can take a minute, and POST /ev/override runs a tick of its own meanwhile.
+let isSending = false;
 let contentionCount = 0;
 let errorCount = 0;
 let lastReplanAtMs = 0;
@@ -70,6 +94,7 @@ export function getLastActuation(): ActuationRecord {
 /** Reset all in-memory actuator state (for tests and clean restarts). */
 export function resetEvActuatorState(): void {
   lastCommand = null;
+  openCommand = null;
   contentionCount = 0;
   errorCount = 0;
   lastReplanAtMs = 0;
@@ -95,6 +120,66 @@ function record(rec: Partial<ActuationRecord> & { status: ActuationStatus; reaso
 function interpretSwitch(state: string | undefined): boolean {
   const s = (state ?? '').trim().toLowerCase();
   return s === 'on' || s === 'true' || s === 'charging' || s === 'home';
+}
+
+/** What the switch shows; null for a state that says nothing about the charger. */
+function shownState(state: string | undefined): boolean | null {
+  return ['unknown', 'unavailable'].includes((state ?? '').trim().toLowerCase()) ? null : interpretSwitch(state);
+}
+
+/** 1, 2, 4 and then 5 minutes, each half a minute short so that the tick it falls on is not missed. */
+function repeatAfterMs(sent: number): number {
+  return Math.min(2 ** (sent - 1), 5) * 60_000 - 30_000;
+}
+
+function commandName(value: boolean | number): string {
+  if (typeof value === 'number') return `set_value ${value}A`;
+  return value ? 'turn_on' : 'turn_off';
+}
+
+/** Send on, off or the charge current. `shownOn` is what the switch showed just before. Throws when the call fails. */
+async function sendCommand(settings: Settings, value: boolean | number, shownOn: boolean | null, nowMs: number): Promise<void> {
+  const call = typeof value === 'number'
+    ? { domain: 'number', service: 'set_value', target: { entity_id: settings.evChargerCurrentEntity }, data: { value } }
+    : { domain: 'switch', service: value ? 'turn_on' : 'turn_off', target: { entity_id: settings.evChargerSwitchEntity } };
+  isSending = true;
+  try {
+    await callHaService({ haUrl: settings.haUrl, haToken: settings.haToken, ...call, timeoutMs: COMMAND_TIMEOUT_MS });
+  } catch (err) {
+    const before = openCommand?.value === value ? openCommand : null;
+    const sent = (before?.sent ?? 0) + 1;
+    openCommand = {
+      value, error: msg(err), sent, sentAtMs: nowMs, nextSendAtMs: nowMs + repeatAfterMs(sent),
+      provenFromMs: before?.provenFromMs ?? (shownOn === value ? nowMs + CHANGE_SHOWN_MS : 0),
+    };
+    console.warn(`[ev-actuator] ${commandName(value)} failed (${sent}x), outcome unknown: ${msg(err)}`);
+    throw err;
+  } finally {
+    isSending = false;
+  }
+  openCommand = null;
+  // A switch command leaves the current to be set again.
+  lastCommand = typeof value === 'number' ? { on: true, amps: value } : { on: value, amps: null };
+}
+
+/**
+ * Look whether an on or off whose outcome is unknown came through after all. If so it counts as
+ * given, and the rest of the tick goes on from there. A command that the plan no longer wants is
+ * not repeated, but watched for as long as it can still show.
+ */
+function settleOpenCommand(shownOn: boolean | null, wantsOn: boolean, nowMs: number): void {
+  if (openCommand === null || typeof openCommand.value === 'number') return;
+  const isWanted = openCommand.value === wantsOn;
+  if (shownOn === openCommand.value && (!isWanted || nowMs >= openCommand.provenFromMs)) {
+    lastCommand = { on: shownOn, amps: null };
+    openCommand = null;
+  } else if (!isWanted && nowMs - openCommand.sentAtMs >= CHANGE_SHOWN_MS) {
+    openCommand = null;
+  } else {
+    if (shownOn !== openCommand.value) openCommand.provenFromMs = 0;
+    // Wanted again later, it is a new command: that must not wait for the repeat of this one.
+    if (!isWanted) Object.assign(openCommand, { sent: 0, nextSendAtMs: 0 });
+  }
 }
 
 function clampAmps(settings: Settings, amps: number): number {
@@ -159,14 +244,10 @@ async function failSafe(settings: Settings, reason: string, err: unknown, nowMs:
       && errorCount >= ERROR_STOP_THRESHOLD
       && settings.evChargerSwitchEntity
       && lastCommand != null
-      && lastCommand.on === true) {
+      && lastCommand.on === true
+      && !(openCommand?.value === false && nowMs < openCommand.nextSendAtMs)) {
     try {
-      await callHaService({
-        haUrl: settings.haUrl, haToken: settings.haToken,
-        domain: 'switch', service: 'turn_off',
-        target: { entity_id: settings.evChargerSwitchEntity },
-      });
-      lastCommand = { on: false, amps: null };
+      await sendCommand(settings, false, null, nowMs);
       return record({ status: 'error', reason: `${reason} → fail-safe stop`, error: msg(err), wrote: true, timestampMs: nowMs });
     } catch { /* swallow — never throw out of the tick */ }
   }
@@ -217,9 +298,11 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
 
   // Read the charger's observed state.
   let observedOn: boolean;
+  let shownOn: boolean | null;
   try {
     const s = await fetchHaEntityState({ haUrl: settings.haUrl, haToken: settings.haToken, entityId: settings.evChargerSwitchEntity });
     observedOn = interpretSwitch(s.state);
+    shownOn = shownState(s.state);
   } catch (err) {
     return failSafe(settings, 'charger state read failed', err, nowMs);
   }
@@ -240,6 +323,8 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
     });
   }
 
+  settleOpenCommand(shownOn, desired.on, nowMs);
+
   // Single-owner contention: observed diverges from what we last commanded.
   if (observedOn !== lastCommand.on) {
     contentionCount++;
@@ -250,32 +335,33 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
     contentionCount = 0;
   }
 
+  const seen = { mode: decision.mode, observed: { on: observedOn }, desired, timestampMs: nowMs };
+  /** Why a command cannot go out on this tick; null when it can. */
+  const heldBack = (value: boolean | number): ActuationRecord | null => {
+    if (isSending) return record({ ...seen, status: 'ok', reason: 'another command is still on its way' });
+    const open = openCommand;
+    if (open?.value !== value || nowMs >= open.nextSendAtMs) return null;
+    return record({
+      ...seen, status: 'error', error: open.error,
+      reason: `${commandName(value)} failed ${open.sent}x → next try in ${Math.ceil((open.nextSendAtMs - nowMs) / 60_000)} min`,
+    });
+  };
+
   // Idempotent write: only when the desired state differs from the last command.
-  // Commit lastCommand PER LEG: if the on/off write succeeds but the amps write
-  // then throws, we must still record the on/off we actually issued — otherwise
-  // lastCommand stays inverted from physical reality, re-firing turn_on and
-  // false-flagging contention forever.
+  // sendCommand commits lastCommand PER LEG: if the on/off write succeeds but the
+  // amps write then throws, the on/off we actually issued is still recorded.
   let wrote = false;
   try {
     if (desired.on !== lastCommand.on) {
-      await callHaService({
-        haUrl: settings.haUrl, haToken: settings.haToken,
-        domain: 'switch', service: desired.on ? 'turn_on' : 'turn_off',
-        target: { entity_id: settings.evChargerSwitchEntity },
-      });
-      // Turning off clears the commanded current; turning on keeps prior amps
-      // until set_value commits below.
-      lastCommand = { on: desired.on, amps: desired.on ? lastCommand.amps : null };
+      const held = heldBack(desired.on);
+      if (held) return held;
+      await sendCommand(settings, desired.on, shownOn, nowMs);
       wrote = true;
     }
     if (settings.evChargerCurrentEntity && desired.on && desired.amps != null && desired.amps !== lastCommand.amps) {
-      await callHaService({
-        haUrl: settings.haUrl, haToken: settings.haToken,
-        domain: 'number', service: 'set_value',
-        target: { entity_id: settings.evChargerCurrentEntity },
-        data: { value: desired.amps },
-      });
-      lastCommand = { on: lastCommand.on, amps: desired.amps };
+      const held = heldBack(desired.amps);
+      if (held) return held;
+      await sendCommand(settings, desired.amps, shownOn, nowMs);
       wrote = true;
     }
   } catch (err) {
@@ -286,8 +372,7 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
 
   return record({
     status: contentionCount >= CONTENTION_THRESHOLD ? 'contention' : 'ok',
-    mode: decision.mode, observed: { on: observedOn }, commanded: lastCommand,
-    desired, wrote, reason: decision.reason, timestampMs: nowMs,
+    ...seen, wrote, reason: decision.reason,
   });
 }
 

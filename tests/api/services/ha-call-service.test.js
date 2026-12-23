@@ -51,6 +51,16 @@ describe('callHaService — generic HA write path', () => {
       .rejects.toThrow(/500/);
   });
 
+  it('gives up after 10 s, or after the time the caller asks for', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    global.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    await callHaService({ ...HA, domain: 'number', service: 'set_value' });
+    await callHaService({ ...HA, domain: 'switch', service: 'turn_on', timeoutMs: 60_000 });
+    expect(timeout.mock.calls).toEqual([[10_000], [60_000]]);
+    expect(global.fetch.mock.calls.map(([, init]) => init.signal)).toEqual(timeout.mock.results.map(r => r.value));
+    timeout.mockRestore();
+  });
+
   it('throws when HA is not configured (no token, no supervisor)', async () => {
     await expect(callHaService({ haUrl: HA.haUrl, haToken: '', domain: 'switch', service: 'turn_on' }))
       .rejects.toThrow(/not configured/);
