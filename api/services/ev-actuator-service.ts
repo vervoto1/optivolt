@@ -63,10 +63,7 @@ interface OpenCommand {
   sent: number;
   sentAtMs: number;
   nextSendAtMs: number;
-  /**
-   * From when on a switch that shows `value` proves it. Later than at once when it showed that
-   * before the command as well: a sleeping car keeps its last state.
-   */
+  /** From when on a switch that shows `value` proves it, see provenFrom(). Infinity: never. */
   provenFromMs: number;
 }
 
@@ -75,6 +72,8 @@ let lastCommand: { on: boolean; amps: number | null } | null = null;
 let openCommand: OpenCommand | null = null;
 // A command can take a minute, and POST /ev/override runs a tick of its own meanwhile.
 let isSending = false;
+// A boot seed is a guess when the switch showed nothing. Up to this time a charge of our own can still turn up.
+let seedUnsureUntilMs = 0;
 let contentionCount = 0;
 let errorCount = 0;
 let lastReplanAtMs = 0;
@@ -137,6 +136,16 @@ function commandName(value: boolean | number): string {
   return value ? 'turn_on' : 'turn_off';
 }
 
+/**
+ * From when on a switch that shows `value` proves that our command came through; `shownOn` is what
+ * it showed before the first try. An "on" from before is not ours, ever: somebody started that
+ * charge by hand, or the car fell asleep with it. Only just after a seed that was a guess it may be.
+ */
+function provenFrom(value: boolean | number, shownOn: boolean | null, nowMs: number): number {
+  if (shownOn !== value) return 0;
+  return value && nowMs >= seedUnsureUntilMs ? Infinity : nowMs + CHANGE_SHOWN_MS;
+}
+
 /** Send on, off or the charge current. `shownOn` is what the switch showed just before. Throws when the call fails. */
 async function sendCommand(settings: Settings, value: boolean | number, shownOn: boolean | null, nowMs: number): Promise<void> {
   const call = typeof value === 'number'
@@ -150,7 +159,7 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
     const sent = (before?.sent ?? 0) + 1;
     openCommand = {
       value, error: msg(err), sent, sentAtMs: nowMs, nextSendAtMs: nowMs + repeatAfterMs(sent),
-      provenFromMs: before?.provenFromMs ?? (shownOn === value ? nowMs + CHANGE_SHOWN_MS : 0),
+      provenFromMs: before?.provenFromMs ?? provenFrom(value, shownOn, nowMs),
     };
     console.warn(`[ev-actuator] ${commandName(value)} failed (${sent}x), outcome unknown: ${msg(err)}`);
     throw err;
@@ -170,13 +179,15 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
 function settleOpenCommand(shownOn: boolean | null, wantsOn: boolean, nowMs: number): void {
   if (openCommand === null || typeof openCommand.value === 'number') return;
   const isWanted = openCommand.value === wantsOn;
-  if (shownOn === openCommand.value && (!isWanted || nowMs >= openCommand.provenFromMs)) {
+  const isProven = isWanted ? nowMs >= openCommand.provenFromMs : openCommand.provenFromMs < Infinity;
+  if (shownOn === openCommand.value && isProven) {
     lastCommand = { on: shownOn, amps: null };
     openCommand = null;
   } else if (!isWanted && nowMs - openCommand.sentAtMs >= CHANGE_SHOWN_MS) {
     openCommand = null;
   } else {
-    if (shownOn !== openCommand.value) openCommand.provenFromMs = 0;
+    // Once it has shown the opposite, `value` is news. A switch that shows nothing for a while is not that.
+    if (shownOn === !openCommand.value) openCommand.provenFromMs = 0;
     // Wanted again later, it is a new command: that must not wait for the repeat of this one.
     if (!isWanted) Object.assign(openCommand, { sent: 0, nextSendAtMs: 0 });
   }
@@ -316,6 +327,7 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   // Clean startup: seed lastCommand from the observed state, write nothing.
   if (lastCommand === null) {
     lastCommand = { on: observedOn, amps: null };
+    seedUnsureUntilMs = shownOn === null ? nowMs + CHANGE_SHOWN_MS : 0;
     return record({
       status: 'seeded', mode: decision.mode, observed: { on: observedOn },
       desired, commanded: lastCommand, wrote: false,
@@ -323,6 +335,8 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
     });
   }
 
+  // Stop was pressed: then it does not matter who started the charge.
+  if (decision.mode === 'manual_stop' && openCommand?.value === true) openCommand.provenFromMs = 0;
   settleOpenCommand(shownOn, desired.on, nowMs);
 
   // Single-owner contention: observed diverges from what we last commanded.

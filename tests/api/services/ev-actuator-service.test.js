@@ -627,26 +627,94 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     expect(log).toEqual([[1, 'turn_on'], [2, 'turn_on'], [3, 'set_value']]);
   });
 
-  it('until Home Assistant has had time to ask the car: then it was charging already', async () => {
+  it.each([1, 5, 60])('a charge started by hand is left alone when a planned block of %i min ends', async (block) => {
     shown = 'on';
     failing.add('turn_on'); // "is_charging"
     wants(true);
-    await ticks(60);
-    expect(sent('turn_on')).toEqual([1, 2, 4, 8]);
-    expect(sent('set_value')).toEqual([13]);
+    await ticks(block);
     wants(false);
-    await tick();
-    expect(sent('turn_off')).toEqual([61]);
+    expect((await ticks(30)).status).toBe('contention');
+    expect(new Set(log.map(([, s]) => s))).toEqual(new Set(['turn_on']));
   });
 
-  it('and a stop goes out at once in that time', async () => {
+  it.each(['unavailable', 'unknown'])('also when the switch was %s for a moment', async (state) => {
     shown = 'on';
     failing.add('turn_on');
     wants(true);
+    await ticks(2);
+    shown = state;
     await tick();
+    shown = 'on';
+    await ticks(20);
+    wants(false);
+    await ticks(3);
+    expect(new Set(log.map(([, s]) => s))).toEqual(new Set(['turn_on']));
+  });
+
+  it('but the Stop button ends it: then it does not matter who started the charge', async () => {
+    shown = 'on';
+    failing.add('turn_on');
+    wants(true); // a planned block, or the Charge button
+    await ticks(3);
+    computeEvDecision.mockResolvedValue(decision({ mode: 'manual_stop' }));
+    await tick();
+    expect(log).toEqual([[1, 'turn_on'], [2, 'turn_on'], [4, 'turn_off']]);
+  });
+
+  it('an old "on" does not end the repeats: the car is started once it can be reached again', async () => {
+    shown = 'on';
+    failing.add('turn_on');
+    wants(true);
+    await ticks(3 * 60);
+    failing.clear();
+    const back = (t - NOW) / MIN;
+    await ticks(6);
+    expect(sent('turn_on').at(-1)).toBeLessThanOrEqual(back + 5);
+    expect(sent('set_value')).toEqual([sent('turn_on').at(-1)]);
     wants(false);
     await tick();
-    expect(log).toEqual([[1, 'turn_on'], [2, 'turn_off']]);
+    expect(sent('turn_off')).toEqual([(t - NOW) / MIN - 1]);
+  });
+
+  it('a stop that failed on a switch that was off already does not hold up a start', async () => {
+    wants(true);
+    await tick();
+    failing.add('turn_off');
+    wants(false); // the switch still shows off, e.g. the car has reached its limit
+    await tick();
+    wants(true);
+    await tick();
+    expect(log).toEqual([[1, 'turn_on'], [1, 'set_value'], [2, 'turn_off'], [3, 'turn_on'], [3, 'set_value']]);
+  });
+
+  describe('after a start of OptiVolt that could not see the switch', () => {
+    beforeEach(async () => {
+      resetEvActuatorState();
+      shown = 'unavailable'; // Home Assistant restarted as well
+      wants(true);
+      await tick();
+      shown = 'on';
+      failing.add('turn_on'); // "is_charging"
+    });
+
+    it.each([1, 30])('a charge of our own may be going on: it is stopped after %i min, when the block ends', async (block) => {
+      await ticks(block);
+      wants(false);
+      const end = (t - NOW) / MIN;
+      await tick();
+      expect(sent('turn_off')).toEqual([end]);
+    });
+
+    it('but a charge that shows on much later is not ours', async () => {
+      wants(false);
+      await ticks(12);
+      wants(true);
+      await ticks(30);
+      wants(false);
+      await ticks(3);
+      expect(sent('turn_on').length).toBeGreaterThan(1);
+      expect(sent('turn_off')).toEqual([]);
+    });
   });
 
   it('a change by hand after a start that was taken as done is reported and not fought', async () => {
@@ -733,6 +801,87 @@ describe('ev-actuator — a command whose outcome is unknown', () => {
     await ticks(60);
     expect(sent('turn_off').slice(0, 5)).toEqual([4, 5, 7, 11, 16]);
     expect(sent('turn_off').length).toBeLessThan(16);
+  });
+});
+
+describe('ev-actuator — a start of our own is always stopped when the plan drops it', () => {
+  const SEC = 1000;
+  const MIN = 60_000;
+  let car;   // what the car really does
+  let shown; // what Home Assistant shows for the switch
+  let calls;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    car = { charging: false, hasCharged: false };
+    calls = [];
+    getLastPlan.mockImplementation(() => plan({ computedAtMs: Date.now() }));
+    fetchHaEntityState.mockImplementation(async () => ({ state: shown }));
+    wants(false);
+  });
+
+  afterEach(() => {
+    stopEvActuator();
+    callHaService.mockReset();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const wants = (on) => computeEvDecision.mockResolvedValue(decision(on ? { is_charging: true, ev_charge_A: 16 } : {}));
+  const show = () => { shown = car.charging ? 'on' : 'off'; };
+  /** Home Assistant looks at the car every ten minutes, and sees it only while it is awake. */
+  const look = () => { if (car.charging) show(); };
+
+  /** The first start is answered after `answerMs` as `outcome` says; every later call within a second. */
+  function answerFirstStart(answerMs, outcome) {
+    callHaService.mockImplementation(({ service, timeoutMs }) => {
+      const isFirst = calls.length === 0;
+      calls.push(service);
+      return new Promise((resolve, reject) => {
+        const ms = isFirst ? answerMs : SEC;
+        setTimeout(() => reject(new Error('The operation was aborted due to timeout')), timeoutMs);
+        // Home Assistant carries on after OptiVolt has given up.
+        setTimeout(() => {
+          const isRefused = (isFirst && outcome === '500 before') || (service === 'turn_on' && car.charging);
+          if (isRefused) return reject(new Error('returned 500'));
+          if (service !== 'set_value') car.charging = service === 'turn_on';
+          car.hasCharged ||= car.charging;
+          if (isFirst && outcome === '500 after') return reject(new Error('returned 500'));
+          show();
+          return resolve();
+        }, ms);
+      });
+    });
+  }
+
+  describe.each(['off', 'unknown'])('the switch showed %s before', (before) => {
+    describe.each([1, 16, 35, 61])('answered after %i s', (answerS) => {
+      it.each(['200', '500 before', '500 after'])('%s', async (outcome) => {
+        for (const blockMin of [2, 7, 45]) {
+          stopEvActuator();
+          resetEvActuatorState();
+          car = { charging: false, hasCharged: false };
+          calls = [];
+          shown = before;
+          answerFirstStart(answerS * SEC, outcome);
+          startEvActuator(settings({ evControlIntervalSeconds: 60 }));
+          const looks = setInterval(look, 10 * MIN);
+          await vi.advanceTimersByTimeAsync(90 * SEC); // the boot seed
+          wants(true);
+          await vi.advanceTimersByTimeAsync(blockMin * MIN);
+          expect(calls[0]).toBe('turn_on');
+          wants(false);
+          await vi.advanceTimersByTimeAsync(13 * MIN);
+          // Only a start that failed can come to nothing, in a block that ends before the repeat.
+          const hasCharged = blockMin > 2 || outcome !== '500 before' || car.hasCharged;
+          expect({ blockMin, ...car, stops: calls.filter((s) => s === 'turn_off').length })
+            .toEqual({ blockMin, charging: false, hasCharged, stops: hasCharged ? 1 : 0 });
+          clearInterval(looks);
+        }
+      });
+    });
   });
 });
 
