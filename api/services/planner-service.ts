@@ -169,6 +169,8 @@ export interface ComputePlanResult {
   evOverdueDeadlineMs?: number;
   /** The settings the plan was made for: the next plan follows this one only while they are the same. */
   settings: Settings;
+  /** When both the car's level and its plug were last really read. */
+  evReadAtMs?: number;
 }
 
 /**
@@ -816,7 +818,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
   // calibration. Rebuilding it here used to drop the last two on every
   // soc=mqtt plan.
   const solverInputs = await getSolverInputs({ readLiveSoc: readMqttSocForPlan, lastPlan });
-  const { timing, evState, evDeadlineMs, evOverdueDeadlineMs, followedPlan } = solverInputs;
+  const { timing, evState, evDeadlineMs, evOverdueDeadlineMs, followedPlan, evReadAtMs } = solverInputs;
   let { cfg, data, settings } = solverInputs;
 
   // A just-completed hold cycle solves like any rebalance-free plan
@@ -949,7 +951,7 @@ export async function computePlan({ updateData = false } = {}): Promise<ComputeP
 
   const rebalanceNudge = getRebalanceNudge(data);
 
-  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs, evOverdueDeadlineMs, settings };
+  const plan: ComputePlanResult = { cfg, data, timing, result, rows: rowsWithDess, summary, rebalanceWindow, rebalanceNudge, computedAtMs: Date.now(), evDeadlineMs, evOverdueDeadlineMs, settings, evReadAtMs };
 
   // Only an Optimal solve may become the plan the hardware loops act on.
   // parseSolution has already rejected results with no usable solution; what
