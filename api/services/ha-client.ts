@@ -108,6 +108,7 @@ interface CallHaServiceOptions extends FetchHaCredentials {
   service: string;                      // e.g. 'turn_on', 'set_value'
   target?: Record<string, unknown>;     // e.g. { entity_id: 'switch.charger' }
   data?: Record<string, unknown>;       // e.g. { value: 16 }
+  timeoutMs?: number;                   // for a device that answers slowly; HA carries on after the caller gave up
 }
 
 /**
@@ -127,6 +128,7 @@ export async function callHaService({
   service,
   target,
   data,
+  timeoutMs = HA_REST_TIMEOUT_MS,
 }: CallHaServiceOptions): Promise<void> {
   const cfg = resolveHaHttpConfig(haUrl, haToken);
   if (!cfg) {
@@ -137,7 +139,7 @@ export async function callHaService({
     method: 'POST',
     headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(HA_REST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`HA service ${domain}.${service} returned ${res.status}`);

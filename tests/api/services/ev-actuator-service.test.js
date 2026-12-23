@@ -428,6 +428,261 @@ describe('ev-actuator — reconcile edge cases', () => {
   });
 });
 
+describe('ev-actuator — a command whose outcome is unknown', () => {
+  const MIN = 60_000;
+  let t;
+  let shown;      // what Home Assistant shows for the switch
+  let failing;    // the services whose calls fail
+  let log;        // [minute, service] of every call
+
+  beforeEach(async () => {
+    t = NOW;
+    shown = 'off';
+    failing = new Set();
+    log = [];
+    loadSettings.mockResolvedValue(settings({ evChargerCurrentEntity: 'number.amps' }));
+    getLastPlan.mockImplementation(() => plan({ computedAtMs: t }));
+    fetchHaEntityState.mockImplementation(async () => ({ state: shown }));
+    callHaService.mockImplementation(async ({ service }) => {
+      log.push([(t - NOW) / MIN, service]);
+      if (failing.has(service)) throw new Error(`HA service switch.${service} returned 500`);
+    });
+    wants(false);
+    await tick(); // seed: off
+  });
+
+  afterEach(() => { callHaService.mockReset(); });
+
+  const wants = (on, amps = 16) => computeEvDecision.mockResolvedValue(
+    decision(on ? { is_charging: true, ev_charge_A: amps } : {}),
+  );
+  /** One control tick, a minute after the one before. */
+  const tick = async () => { const r = await runActuatorTick(t); t += MIN; return r; };
+  const ticks = async (n) => { let r; for (let i = 0; i < n; i++) r = await tick(); return r; };
+  const sent = (service) => log.filter(([, s]) => s === service).map(([minute]) => minute);
+
+  it('gives every charger command the time a sleeping car needs', async () => {
+    wants(true);
+    await tick();
+    shown = 'on';
+    wants(false);
+    await tick();
+    expect(callHaService.mock.calls.map(([c]) => [c.service, c.timeoutMs]))
+      .toEqual([['turn_on', 60_000], ['set_value', 60_000], ['turn_off', 60_000]]);
+  });
+
+  it('a start that failed but shows on is done: no repeat, the current is set, and a later stop goes out', async () => {
+    failing.add('turn_on');
+    wants(true);
+    expect((await tick()).status).toBe('error');
+    shown = 'on';
+    const r = await tick();
+    expect(r).toMatchObject({ status: 'ok', wrote: true, commanded: { on: true, amps: 16 }, contentionCount: 0 });
+    await ticks(30);
+    expect(log).toEqual([[1, 'turn_on'], [2, 'set_value']]);
+    wants(false);
+    await tick();
+    expect(log.at(-1)).toEqual([33, 'turn_off']);
+  });
+
+  it('a stop that failed but shows off is done, and a later start goes out', async () => {
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await tick();
+    shown = 'off';
+    expect(await tick()).toMatchObject({ status: 'ok', wrote: false, commanded: { on: false, amps: null } });
+    await ticks(30);
+    expect(sent('turn_off')).toEqual([2]);
+    wants(true);
+    await tick();
+    expect(sent('turn_on')).toEqual([1, 34]);
+  });
+
+  it('a start that shows off is sent again, at the next tick first and then after a growing wait', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await ticks(5 * 60);
+    expect(sent('turn_on').slice(0, 7)).toEqual([1, 2, 4, 8, 13, 18, 23]);
+    expect(sent('turn_on').length).toBeLessThan(65);
+    expect(sent('set_value')).toEqual([]);
+    // The car is back: at most five minutes later it is told to start, and all is as usual.
+    failing.clear();
+    const back = (t - NOW) / MIN;
+    await ticks(6);
+    expect(sent('turn_on').at(-1)).toBeLessThanOrEqual(back + 5);
+    expect(sent('set_value')).toEqual([sent('turn_on').at(-1)]);
+  });
+
+  it('says what it waits for between two tries', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await ticks(2);
+    expect(await tick()).toMatchObject({
+      status: 'error', wrote: false, observed: { on: false }, desired: { on: true, amps: 16 }, commanded: { on: false },
+      reason: 'turn_on failed 2x → next try in 1 min', error: 'HA service switch.turn_on returned 500',
+    });
+  });
+
+  it('a stop that the plan newly wants never waits for the repeat of a start', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await ticks(6); // the next repeat is due at minute 8
+    shown = 'on';   // the car started after all
+    wants(false);
+    await tick();
+    expect(log.at(-1)).toEqual([7, 'turn_off']);
+  });
+
+  it('nor for the wait of an earlier stop that failed', async () => {
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await ticks(6);
+    expect(sent('turn_off')).toEqual([2, 3, 5]); // the next one is due at minute 9
+    wants(true);
+    await tick();  // still on: nothing to do
+    failing.clear();
+    wants(false);
+    await tick();
+    expect(sent('turn_off')).toEqual([2, 3, 5, 9]);
+    expect(sent('turn_on')).toEqual([1]);
+  });
+
+  it('starts at once again when the stop came through after the plan had changed its mind', async () => {
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await tick();
+    wants(true);
+    await tick();
+    shown = 'off';
+    await tick();
+    expect(sent('turn_on')).toEqual([1, 4]);
+  });
+
+  it('a start that shows only after the plan has dropped it is stopped', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await tick();
+    wants(false);
+    await ticks(9); // a change the car made can show ten minutes late
+    expect(log).toEqual([[1, 'turn_on']]); // no stop on suspicion: it would wake the car
+    shown = 'on';
+    await tick();
+    expect(log.slice(1)).toEqual([[11, 'turn_off']]);
+  });
+
+  it('after that time a switch that goes on is somebody else\'s, and is reported and left alone', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await tick();
+    wants(false);
+    await ticks(14);
+    shown = 'on';
+    expect((await ticks(3)).status).toBe('contention');
+    expect(log).toEqual([[1, 'turn_on']]);
+  });
+
+  it.each(['unavailable', 'unknown'])('an %s switch does not confirm a stop', async (state) => {
+    wants(true);
+    await tick();
+    shown = 'on';
+    failing.add('turn_off');
+    wants(false);
+    await tick();
+    shown = state;
+    await tick();
+    expect(sent('turn_off')).toEqual([2, 3]);
+  });
+
+  it('a switch that showed on before our start proves nothing: a sleeping car keeps its last state', async () => {
+    shown = 'on';
+    failing.add('turn_on'); // the car took too long to wake
+    wants(true);
+    await tick();
+    failing.clear();
+    await tick();
+    expect(log).toEqual([[1, 'turn_on'], [2, 'turn_on'], [2, 'set_value']]);
+  });
+
+  it('until Home Assistant has had time to ask the car: then it was charging already', async () => {
+    shown = 'on';
+    failing.add('turn_on'); // "is_charging"
+    wants(true);
+    await ticks(60);
+    expect(sent('turn_on')).toEqual([1, 2, 4, 8]);
+    expect(sent('set_value')).toEqual([13]);
+    wants(false);
+    await tick();
+    expect(sent('turn_off')).toEqual([61]);
+  });
+
+  it('and a stop goes out at once in that time', async () => {
+    shown = 'on';
+    failing.add('turn_on');
+    wants(true);
+    await tick();
+    wants(false);
+    await tick();
+    expect(log).toEqual([[1, 'turn_on'], [2, 'turn_off']]);
+  });
+
+  it('a change by hand after a start that was taken as done is reported and not fought', async () => {
+    failing.add('turn_on');
+    wants(true);
+    await tick();
+    shown = 'on';
+    await tick();
+    shown = 'off';
+    expect((await ticks(10)).status).toBe('contention');
+    expect(log).toEqual([[1, 'turn_on'], [2, 'set_value']]);
+  });
+
+  it('a current that keeps failing is repeated with the same growing wait; another current goes out at once', async () => {
+    failing.add('set_value');
+    wants(true);
+    await tick();
+    shown = 'on';
+    await ticks(6);
+    expect(log.map(([minute, s]) => `${minute} ${s}`)).toEqual(['1 turn_on', '1 set_value', '2 set_value', '4 set_value']);
+    wants(true, 10);
+    expect((await tick()).error).toMatch(/500/);
+    expect(sent('set_value')).toEqual([1, 2, 4, 8]);
+    wants(false);
+    await tick();
+    expect(sent('turn_off')).toEqual([9]);
+  });
+
+  it('a settings save during a start does not lose what was commanded', async () => {
+    let answer;
+    callHaService.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    wants(true);
+    const running = tick();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    resetEvActuatorState(); // what a save does to the loop
+    answer();
+    expect(await running).toMatchObject({ status: 'ok', commanded: { on: true, amps: 16 } });
+  });
+
+  it("the stop of evFailSafeMode 'stop' is repeated with the same growing wait", async () => {
+    loadSettings.mockResolvedValue(settings({ evFailSafeMode: 'stop' }));
+    wants(true);
+    await tick();
+    failing.add('turn_off');
+    fetchHaEntityState.mockRejectedValue(new Error('HA down'));
+    await ticks(60);
+    expect(sent('turn_off').slice(0, 5)).toEqual([4, 5, 7, 11, 16]);
+    expect(sent('turn_off').length).toBeLessThan(16);
+  });
+});
+
 describe('ev-actuator — control loop lifecycle', () => {
   beforeEach(() => {
     vi.useFakeTimers();
