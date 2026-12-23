@@ -10,13 +10,14 @@
 **Car**
 
 - **A new plan no longer makes the car stop and start.** The plan is made again every 5 minutes, and it changed its mind about the car each time: it counted what the running quarter of an hour had already charged twice, and it swapped quarters that cost the same. Since 0.7.92 really stops the car, that made 3.1 starts a night in a simulation of 220 nights, 10 at worst. It is now 1.7, for the 1.7 blocks in the plan, 4 at worst, and the car reached its target every night.
-  - A quarter in which the car charges as planned is finished. It still stops, as before, when the target is reached, you press Stop, the car is unplugged, the price is above your limit or EV charging is switched off.
+  - A quarter in which the car charges as planned is finished. It still stops, as before, when the target is reached, you press Stop, the car is unplugged, the price is above your limit or EV charging is switched off. A quarter that was only needed for the minimum level ends when that level is reached.
   - For the quarters after it the car stays with the last plan, unless moving saves more than 3 cents over the whole plan, or the target or the "ready by" time needs it. A quarter more or less goes at the edge of a block.
   - The plan, the schedule for the inverter and the charger follow the same quarters, so the home battery doesn't discharge into a car that charges on.
   - A charge that runs right up to the "ready by" time keeps a little in hand, because a real charge is slower than planned.
   - After a restart, or with another setting, target or "ready by" time, the car is planned from scratch, as before.
   - Without a car to charge, the plan for the home battery is made exactly as before.
-- **When Home Assistant can't tell the car's level or whether it is plugged in,** a car that was charging as planned goes on. It used to drop out of the plan, stop, and start again minutes later.
+- **When Home Assistant can't tell the car's level or whether it is plugged in,** a car that was charging as planned goes on. It used to drop out of the plan, stop, and start again minutes later. After 12 hours without a real reading it does drop out of the plan.
+- **A multi-day plan that the solver can't finish in time is made again with the car in the quarters of the last plan.** Until now you then got a plan on published prices only. It could happen on days with much sun or with a small grid connection. One plan never holds up the charge limiter and the other loops longer than before: 45 seconds, or 30 without the multi-day horizon.
 - **A charge that somebody started by hand is no longer stopped when a planned block ends.** If the car was charging already, Home Assistant refused OptiVolt's start, and 0.7.92 then took the "on" of the switch for its own work. A switch that showed "on" before the first try now never proves a start.
   - In such a block OptiVolt goes on trying to start, at most every 5 minutes once the first tries have failed. `GET /ev/actuation` shows the failed start, and the charge current is not set.
   - Pressing **Stop** while OptiVolt is trying to start does end the charge, whoever started it.
