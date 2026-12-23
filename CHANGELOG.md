@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.94 - 2026-12-23
+
+**After the update**
+
+- **Nothing to do.** No setting changes. If `planAlarmNotifyService` is set, your phone also gets the new message about the car.
+
+**Car**
+
+- **A car that stops in the middle of a planned block is started again once.** Until now OptiVolt took that for a stop by hand and left the car alone, so it could stand still until 09:00. If the plan still wants to charge and the switch has shown "off" for five minutes in a row, one new start now goes out. Home Assistant can show the stop up to ten minutes late, so the car can stand still for about a quarter of an hour.
+  - There is one new start per planned block, however long new plans make that block. After the car was unplugged, or in the next block, it can happen again.
+  - A new start that is refused is tried four times in seven minutes, and then no more in that block. A stop that the plan wants still goes out at once.
+  - **A charge that somebody stops outside OptiVolt is started again once too:** in the car's own app, by an automation, or in Home Assistant when the car takes more than 5 s to answer. To stop it for good, press **Stop** in OptiVolt.
+  - Left alone: after **Stop**, a car that is unplugged, a car at or just below its own limit, a car whose level is unknown, and a charge that somebody switched off in Home Assistant, if Home Assistant knows that it was a person.
+- **You get a message when that new start doesn't help.** If the start is refused, or the car stops again, and it is more than 2 % below its target, OptiVolt shows one notification in Home Assistant and sends one phone message if a notify service is set. The notification goes away when the car charges again, is unplugged or is full, or when you pause or switch off the charger control. It is separate from the planning alarm.
+  - To start the car yourself, use its own app, or press **Stop** and then **Auto** on the EV tab. **Charge** alone doesn't start a car that has stopped by itself, as before.
+- **`GET /ev/actuation` has a new field `newStart`:** when the switch went off, when the last start was sent, how many tries it took, and what came of it (`charging`, `refused` or `stopped_again`).
+
 ## 0.7.93 - 2026-12-23
 
 **After the update**
