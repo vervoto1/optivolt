@@ -97,21 +97,26 @@ function planToFollow(
  * charges between the two is added or taken off. With the level of now, the
  * plan would count what the running quarter has already charged twice.
  *
- * While the car charges, it is the lowest level the reading allows: the car stops
- * by itself at the target, but a charge that falls just short needs another start.
- * It is below the target then, because the car has not reported that yet.
+ * While the car charges, or when its charge runs up to the deadline, the plan
+ * counts on a little more than that level asks for, in whole quarters: the car
+ * stops by itself at the target, but a charge that falls just short needs another
+ * start. A quarter that is only partly needed can also make the solver a hundred
+ * times slower.
  */
 function evSocAtSlotStart(plan: LastEvPlan, reading_percent: number, readAtMs: number, startMs: number, nowMs: number, isCharging: boolean): number {
   const at = Math.max(nowMs - EV_SOC_MAX_AGE_MS, Number.isFinite(readAtMs) ? Math.min(readAtMs, nowMs) : nowMs);
-  let soc_percent = reading_percent + plannedEvSoc(plan, startMs) - plannedEvSoc(plan, at);
-  const target_percent = plan.cfg.ev!.evTargetSoc_percent;
-  if (isCharging) soc_percent = Math.min(soc_percent, target_percent) - EV_SOC_ROUNDING_PERCENT;
+  const soc_percent = reading_percent + plannedEvSoc(plan, startMs) - plannedEvSoc(plan, at);
   // A charge that runs up to the deadline has no quarter left to catch up in.
   const lastRow = plan.evDeadlineMs != null && plan.rows.find(row => row.ev_target_met != null);
-  if (lastRow && chargesEvAt(plan, lastRow.timestampMs)) {
-    soc_percent -= EV_SLOWER_THAN_PLANNED * (target_percent - soc_percent);
-  }
-  return Math.max(0, soc_percent);
+  const isUpToDeadline = lastRow && chargesEvAt(plan, lastRow.timestampMs);
+  if (!isCharging && !isUpToDeadline) return soc_percent;
+
+  const ev = plan.cfg.ev!;
+  let needed_percent = Math.max(0, ev.evTargetSoc_percent - soc_percent);
+  if (isCharging) needed_percent += EV_SOC_ROUNDING_PERCENT;
+  if (isUpToDeadline) needed_percent *= 1 + EV_SLOWER_THAN_PLANNED;
+  const perSlot_percent = ev.evMaxChargePower_W * plan.cfg.stepSize_m / 60 * ev.evChargeEfficiency_percent / ev.evBatteryCapacity_Wh;
+  return Math.max(0, ev.evTargetSoc_percent - Math.ceil(needed_percent / perSlot_percent - 1e-6) * perSlot_percent);
 }
 
 /**

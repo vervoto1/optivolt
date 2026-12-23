@@ -167,7 +167,15 @@ describe('a quarter that was begun is finished', () => {
     // Ten minutes later 2.3 % is in the car. That is part of this quarter, not one less to charge.
     const second = await plan(at(0, 55), 80 - 12.4 * PER_SLOT + PER_SLOT * 10 / 15);
     expect(quarters(second)).toEqual(between(0, 45, 4, 0));
-    expect(second.rows[0].ev_soc_percent).toBeCloseTo(first.rows[0].ev_soc_percent - 0.5, 1);
+  });
+
+  it('plans whole quarters while the car charges: with a part of one the solver can need half a minute', async () => {
+    await begin();
+    const p = await plan(at(0, 55), 80 - 12.4 * PER_SLOT + PER_SLOT * 10 / 15);
+    const { evInitialSoc_percent } = p.cfg.ev;
+    expect((80 - evInitialSoc_percent) / PER_SLOT).toBeCloseTo(13, 6);
+    expect(p.rows.filter(r => r.ev_charge > 0).every(r => r.ev_charge === 11040)).toBe(true);
+    expect(p.rows.find(r => r.ev_target_met != null).ev_target_met).toBe(true);
   });
 
   it('charges on when the level jumps and the quarter is no longer needed', async () => {
@@ -180,8 +188,8 @@ describe('a quarter that was begun is finished', () => {
 
   it('takes a reading for ten minutes old at most: the car reports that often', async () => {
     await plan(at(1, 0), 50);
-    const p = await plan(at(1, 16), 50, at(0, 0));
-    expect(p.cfg.ev.evInitialSoc_percent).toBeCloseTo(50 + PER_SLOT * 9 / 15 - 0.5, 2);
+    // Nine minutes of charging before 01:15 are added, not all fifteen: that leaves nine quarters, not eight.
+    expect(quarters(await plan(at(1, 16), 50, at(0, 0)))).toHaveLength(9);
   });
 
   it('ends at the target, so that the charger still stops there', async () => {
@@ -259,9 +267,7 @@ describe('while the car cannot be read', () => {
       expect(quarters(await computePlan())[0]).toBe(`01:${String(Math.floor(m / 15) * 15).padStart(2, '0')}`);
     }
     // At 01:45 it has had three quarters, whether that was read or not.
-    const { evInitialSoc_percent } = getLastPlan().cfg.ev;
-    expect(evInitialSoc_percent).toBeGreaterThanOrEqual(50 + 3 * PER_SLOT - 0.51);
-    expect(evInitialSoc_percent).toBeLessThan(50 + 3 * PER_SLOT + 0.01);
+    expect(quarters(getLastPlan())).toHaveLength(before.length - 3);
     expect(quarters(getLastPlan()).at(-1)).toBe(before.at(-1));
   });
 
