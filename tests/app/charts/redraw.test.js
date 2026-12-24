@@ -144,6 +144,17 @@ describe('redrawing a chart', () => {
     expect([box().style.opacity, canvas.style.cursor]).toEqual(['1', 'help']);
   });
 
+  it('skips the entry animation only while a tooltip is open, so that it is placed by the final values', () => {
+    drawPricesStepLines(canvas, rows(0, 100));
+    expect(canvas._chart.options.animation).not.toBe(false);
+    point(canvas._chart, 6);
+    drawPricesStepLines(canvas, rows(1, 200));
+    expect(canvas._chart.options.animation).toBe(false);
+    dismissChartHighlights(null);
+    drawPricesStepLines(canvas, rows(2, 200));
+    expect(canvas._chart.options.animation).not.toBe(false);
+  });
+
   it('leaves one chart per canvas', () => {
     for (let i = 0; i < 20; i++) drawPricesStepLines(canvas, rows(i, 10));
     expect(Object.keys(Chart.instances)).toHaveLength(1);

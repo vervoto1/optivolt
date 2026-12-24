@@ -12,7 +12,7 @@ export function keepRowInPlace(tables, draw) {
   const topOf = (row) => row.getBoundingClientRect().top;
   const kept = tables
     .map((table) => [...(table?.rows ?? [])].find((row) => row.getBoundingClientRect().bottom > 0))
-    .find((row) => row?.dataset.slot && topOf(row) <= 0);
+    .find((row) => row?.dataset.slot);
   const table = kept?.closest("table");
   const top = kept && topOf(kept);
   const result = draw();
