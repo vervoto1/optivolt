@@ -283,6 +283,12 @@ export function settingsKeysForElement(els, element) {
   return [...new Set(settingsFieldsForElement(els, element).map((field) => field.split(".")[0]))];
 }
 
+/** Whether one of the two numbers of a CV threshold is typed in and the other is still empty. */
+export function isCvThresholdHalfTyped(els) {
+  return [[els.cvThreshold1Soc, els.cvThreshold1Power], [els.cvThreshold2Soc, els.cvThreshold2Power]]
+    .some(([soc, power]) => (soc.value === "") !== (power.value === ""));
+}
+
 /**
  * Write only the controls of `keys` (settings keys, or single fields of a
  * block) from `settings` (a full settings object, e.g. the POST /settings
@@ -300,7 +306,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
   }
   if (Object.keys(subset).length === 0) return;
   fillForm(subset, settings);
-  shownValues(els).remember(snapshotUI(els), fields);
+  shownValues(els).remember(snapshotUI(els), fields, settings);
   // fillForm derives these from the subset, which may lack the controls
   // they read or write; recompute them against the whole form.
   updateTerminalCustomUI(els);
@@ -311,7 +317,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
 
 export function hydrateUI(els, obj = {}) {
   fillForm(els, obj);
-  shownValues(els).remember(snapshotUI(els));
+  shownValues(els).remember(snapshotUI(els), undefined, obj);
 }
 
 function fillForm(els, obj) {
@@ -411,10 +417,11 @@ function fillForm(els, obj) {
   if (els.cvEnabled) els.cvEnabled.checked = obj.cvPhase?.enabled ?? false;
   const cvT1 = obj.cvPhase?.thresholds?.[0];
   const cvT2 = obj.cvPhase?.thresholds?.[1];
-  if (els.cvThreshold1Soc) els.cvThreshold1Soc.value = cvT1?.soc_percent ?? 95;
-  if (els.cvThreshold1Power) els.cvThreshold1Power.value = cvT1?.maxChargePower_W ?? 9360;
-  if (els.cvThreshold2Soc) els.cvThreshold2Soc.value = cvT2?.soc_percent ?? 97;
-  if (els.cvThreshold2Power) els.cvThreshold2Power.value = cvT2?.maxChargePower_W ?? 2600;
+  // Empty when not stored: any number here would look like a stored one.
+  if (els.cvThreshold1Soc) els.cvThreshold1Soc.value = cvT1?.soc_percent ?? "";
+  if (els.cvThreshold1Power) els.cvThreshold1Power.value = cvT1?.maxChargePower_W ?? "";
+  if (els.cvThreshold2Soc) els.cvThreshold2Soc.value = cvT2?.soc_percent ?? "";
+  if (els.cvThreshold2Power) els.cvThreshold2Power.value = cvT2?.maxChargePower_W ?? "";
 
   // BATTERY CHARGE-CURRENT CONTROLLER
   const bcc = obj.batteryChargeControl ?? {};

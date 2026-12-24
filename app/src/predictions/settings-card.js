@@ -34,7 +34,7 @@ export function createSettingsCard({ key, label, defaults, controls, read }) {
   return {
     fill(settings) {
       fill(complete(settings), Object.keys(idOf));
-      form.filled();
+      form.filled(settings ?? {});
     },
     async save() {
       let error = null;

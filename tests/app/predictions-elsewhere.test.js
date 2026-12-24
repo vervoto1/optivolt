@@ -152,6 +152,18 @@ it.each(CARDS)('a save of $key with a slow read does not undo the one after it',
   expect(server.settings[key]).toMatchObject({ enabled: false, mode: 'suggest' });
 });
 
+it('a card that could not read its settings stores the default that somebody chooses', async () => {
+  server.on = () => 'lost';
+  await CARDS[1].open();
+  server.on = () => undefined;
+  expect($('autosel-window-days').value).toBe('28');
+  server.elsewhere('predictionAutoSelect', { windowDays: 21 });
+  const expected = { ...server.settings.predictionAutoSelect, windowDays: 28 };
+  type('autosel-window-days', '28');
+  await saved();
+  expect(server.settings.predictionAutoSelect).toEqual(expected);
+});
+
 it('a card shows what the server made of a number once the cursor leaves it', async () => {
   await CARDS[1].open();
   focus('autosel-window-days');
@@ -252,6 +264,20 @@ describe('the prediction settings', () => {
     type('pred-pv-history', '30');
     await saved();
     expect(server.prediction.pvConfig).toEqual({ ...STORED.pvConfig, latitude: 52.5, longitude: 5.5, historyDays: 30 });
+  });
+
+  it('choosing the sensor that the form falls back to stores it, when the stored one is not in the list', async () => {
+    const sensors = [...STORED.sensors, { id: 'sensor.solar', name: 'Solar Generation' }];
+    const pvConfig = { ...STORED.pvConfig, pvSensor: 'Gone' };
+    server.prediction = { ...server.prediction, sensors, pvConfig };
+    await open();
+    expect($('pred-pv-sensor').value).toBe('');
+    type('pred-pv-history', '30');
+    await saved();
+    expect(server.prediction.pvConfig).toEqual({ ...pvConfig, historyDays: 30 }); // a neighbour leaves it alone
+    type('pred-pv-sensor', 'Solar Generation');
+    await saved();
+    expect(server.prediction.pvConfig).toEqual({ ...pvConfig, historyDays: 30, pvSensor: 'Solar Generation' });
   });
 
   it('stores nothing when a login page answers the read', async () => {

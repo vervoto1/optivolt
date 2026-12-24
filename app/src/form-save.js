@@ -16,12 +16,18 @@ function readField(config, field) {
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Whether `field` has the same value in two configs. */
+export const isSameField = (a, b, field) => same(readField(a, field), readField(b, field));
+
 /**
  * What a form showed, per field, when it was last filled with stored values or saved. This is read
  * back from the form, not taken from what was stored: filling and reading can round or trim.
  */
 export function createShownValues() {
   const shown = new Map();
+  // Fields whose stored value the form reads as another one: a choice that is not in the list, a
+  // number below the minimum, or nothing stored.
+  const unlike = new Set();
   /** The fields of `config`, as read from the form now, that a person changed. Unknown counts as changed. */
   const changed = (config) => fieldsOf(config)
     .filter((field) => !shown.has(field) || !same(shown.get(field), readField(config, field)));
@@ -32,12 +38,29 @@ export function createShownValues() {
       const present = new Set(fieldsOf(config));
       return [...changed(config), ...[...shown.keys()].filter((field) => !present.has(field))];
     },
-    remember(config, fields = fieldsOf(config)) {
-      for (const field of fields) shown.set(field, readField(config, field));
+    /** `stored` is what the form was filled with; leave it out when `config` itself was stored. */
+    remember(config, fields = fieldsOf(config), stored = config) {
+      for (const field of fields) {
+        shown.set(field, readField(config, field));
+        if (isSameField(config, stored, field)) unlike.delete(field);
+        else unlike.add(field);
+      }
     },
     /** Send `fields` with the next save whatever they hold. */
     forget(fields) {
       for (const field of fields) shown.delete(field);
+    },
+    /**
+     * Somebody edited the controls of `fields`. Where the form could not show the stored value, that
+     * is a change whatever they hold now: it may be just what the form took the stored value for.
+     */
+    edited(fields) {
+      for (const field of fields) if (unlike.has(field)) shown.delete(field);
+    },
+    /** `config` with `field`, a field of a block, as the form showed it. */
+    withShown(config, field) {
+      const [key, name] = field.split('.');
+      return { ...config, [key]: { ...config[key], [name]: shown.get(field) } };
     },
   };
 }
@@ -76,6 +99,14 @@ export const mayBeStored = (error) => error?.status !== 400 && !error?.notSent;
 export function createFormSave({ controls, read, fill, send, edited = () => true }) {
   const shown = createShownValues();
   let running = null; // the last save, until it is done
+  let watching = false;
+
+  function watchEdits() {
+    if (watching) return;
+    watching = true;
+    const onEdit = ({ target }) => shown.edited(Object.keys(controls).filter((field) => controls[field] === target.id));
+    for (const type of ['input', 'change']) document.addEventListener(type, onEdit, true);
+  }
 
   // Show what is stored, except where the person has an unsaved change. A control they are in
   // follows when they leave it.
@@ -89,8 +120,8 @@ export function createFormSave({ controls, read, fill, send, edited = () => true
       control.addEventListener('blur', () => show(stored, [field]), { once: true });
       return false;
     });
-    fill(stored, free.filter((field) => !same(readField(form, field), readField(stored, field))));
-    shown.remember(read(), free);
+    fill(stored, free.filter((field) => !isSameField(form, stored, field)));
+    shown.remember(read(), free, stored);
   }
 
   async function saveNow(prepare) {
@@ -109,8 +140,11 @@ export function createFormSave({ controls, read, fill, send, edited = () => true
   }
 
   return {
-    /** The form was filled with stored values, or only these `fields` of it. */
-    filled: (fields) => shown.remember(read(), fields),
+    /** The form was filled with `stored`, or only these `fields` of it. */
+    filled(stored, fields) {
+      watchEdits();
+      shown.remember(read(), fields, stored);
+    },
     /** Somebody chose the values of `fields` with a button: save them even if the form showed them already. */
     choose: (fields) => shown.forget(fields),
     /**

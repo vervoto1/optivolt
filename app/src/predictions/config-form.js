@@ -100,7 +100,7 @@ export function isPredictionFormHydrated() {
 export function applyPredictionConfigToForm(config) {
   temperatureInUse = false;
   fillPredictionForm(config, Object.keys(CONTROLS));
-  formSave.filled();
+  formSave.filled(config);
   // The form now mirrors the server, so nothing local is pending.
   strategyDirty = false;
   formHydrated = true;
@@ -202,7 +202,7 @@ export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastReso
         const { lookbackWeeks, dayFilter, aggregation } = run.best;
         // Keep the form's sensor: the selector never moves between sensors.
         renderHistoricalConfig({ sensor: getVal('pred-active-sensor'), lookbackWeeks, dayFilter, aggregation });
-        formSave.filled(CHOSEN_BY_AUTO_SELECT);
+        formSave.filled({ historicalPredictor: run.best }, CHOSEN_BY_AUTO_SELECT);
         strategyDirty = false;
       }
       rerenderTable(validationDeps);
@@ -280,7 +280,7 @@ export async function useTemperatureRow(row) {
     const fallback = stored.historicalPredictor;
     if (fallback && !strategyDirty) {
       renderHistoricalConfig(fallback);
-      formSave.filled(fieldsOfBlock('historicalPredictor'));
+      formSave.filled(stored, fieldsOfBlock('historicalPredictor'));
       strategyDirty = fallback.sensor !== row.sensor;
     }
     applyTemperatureRow(row);

@@ -14,6 +14,7 @@ import { updateEvPanel } from "./ev-tab.js";
 import { isBlock, mayBeStored } from "./form-save.js";
 import {
   hydrateSettingsKeys,
+  isCvThresholdHalfTyped,
   settingsFields,
   settingsFieldsForElement,
   settingsKeysForElement,
@@ -100,6 +101,8 @@ export function createOptimizerController({ els, services = {} }) {
   // server.
   const dirtyKeys = new Map();
   let editGeneration = 0;
+  // The fields of blocks that were edited since the last save started.
+  const editedFields = new Set();
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
@@ -478,6 +481,12 @@ export function createOptimizerController({ els, services = {} }) {
   function trackSettingsEdits(root = document) {
     const onEdit = (event) => {
       markSettingsDirty(...deps.settingsKeysForElement(els, event.target));
+      for (const field of deps.settingsFieldsForElement(els, event.target)) {
+        // Half a CV threshold can't be read: no value yet, and nothing to put back.
+        if (!field.includes(".") || (field === "cvPhase.thresholds" && isCvThresholdHalfTyped(els))) continue;
+        shownValues(els).edited([field]);
+        editedFields.add(field);
+      }
     };
     root.addEventListener("input", onEdit, true);
     root.addEventListener("change", onEdit, true);
@@ -543,13 +552,14 @@ export function createOptimizerController({ els, services = {} }) {
       // whose fields were all set back: nothing to send.
       else dirtyKeys.delete(key);
     }
+    showUnchangedAgain(form, new Set([...fields.values()].flat()));
     if (keys.length === 0) return null;
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
     const { saved, failures, stored, refusedOver } = await saveKeys(keys, form, fields);
 
     for (const key of saved) {
-      pendingRefill.delete(key);
+      for (const field of fields.get(key)) pendingRefill.delete(field);
       shownValues(els).remember(form, fields.get(key));
       if (dirtyKeys.get(key) === generations.get(key)) dirtyKeys.delete(key); // else edited again meanwhile
     }
@@ -558,6 +568,17 @@ export function createOptimizerController({ els, services = {} }) {
     for (const [key, settings] of refusedOver) rehydrateFromServer(settings, [key]);
     if (failures.length === 0) return null;
     return [...new Set(failures.map((failure) => failure.message))].join("; ");
+  }
+
+  // An edited field that the form reads as the value it showed before (0 typed
+  // where the minimum is 5) is not saved, so no answer will correct it: show
+  // the stored value again.
+  function showUnchangedAgain(form, changed) {
+    const unchanged = [...editedFields].filter((field) => !changed.has(field));
+    editedFields.clear();
+    for (const field of unchanged) {
+      refillFields(pendingRefill.get(field) ?? shownValues(els).withShown(form, field), [field]);
+    }
   }
 
   // POST `keys` as one patch. When the server rejects it (400), save what it
