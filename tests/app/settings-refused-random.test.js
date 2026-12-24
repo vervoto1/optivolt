@@ -51,7 +51,7 @@ async function run(seed, steps) {
   server = fakeServer(HOUSE);
   const page = openPage(server);
   let edited = new Set(); // since the last save after which nothing was left
-  const count = { saved: 0, partly: 0, unclear: 0, failed: 0 };
+  const count = { saved: 0, partly: 0, pairs: 0, failed: 0 };
   for (let step = 0; step < steps; step++) {
     const said = [];
     const edits = next() < 0.3 ? Object.entries(CORRECT) : Array.from({ length: 1 + Math.floor(next() * 4) }, () => {
@@ -87,10 +87,10 @@ async function run(seed, steps) {
       edited = new Set();
     } else if (page.bar().includes('Failed to fetch')) {
       count.failed++;
-    } else if (messages.some((words) => waiting.filter((field) => words.includes(field)).length > 1)) {
-      count.unclear++; // two changed thresholds in the wrong order: their whole block waits
     } else {
       count.partly++;
+      // Two changed thresholds in the wrong order: neither is stored, and both are named.
+      if (messages.some((words) => waiting.filter((field) => words.includes(field)).length > 1)) count.pairs++;
       expect(waiting, `${where}: held back without being named`).toEqual(waiting.filter((field) => messages.some((words) => words.includes(field))));
       expect(waiting, `${where}: a refusal, but everything is stored`).not.toEqual([]);
       edited = new Set(waiting);

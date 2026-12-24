@@ -162,18 +162,60 @@ describe('thresholds that belong together', () => {
     try { return !!store(fakeServer(HOUSE).settings, { [block]: body }); } catch { return false; }
   }
 
-  it.each([
-    [TUNER, ['bbcTopStart', '3.54'], ['bbcTopCap', '3.5'], 'bbcEnabled', 'batteryBalanceControl.topStart (3.54) must not be above batteryBalanceControl.topCap (3.5)'],
-    [LIMITER, ['bccRestore', '3.48'], ['bccReduce', '3.45'], 'bccEnabled', 'batteryChargeControl.restoreVoltage (3.48) must be below batteryChargeControl.reduceVoltage (3.45)'],
-  ])('%s: when both were changed and are wrong together, it is not clear which one is refused: the block stays as it is', async (block, low, high, off, message) => {
+  const WRONG_TOGETHER = [
+    [TUNER, ['bbcTopStart', '3.54'], ['bbcTopCap', '3.5'], 'bbcEnabled', '3.45 and 3.55', 'batteryBalanceControl.topStart (3.54) must not be above batteryBalanceControl.topCap (3.5)'],
+    [LIMITER, ['bccRestore', '3.48'], ['bccReduce', '3.45'], 'bccEnabled', '3.4 and 3.5', 'batteryChargeControl.restoreVoltage (3.48) must be below batteryChargeControl.reduceVoltage (3.45)'],
+  ];
+
+  it.each(WRONG_TOGETHER)('%s: when both were changed and are wrong together, neither is stored, and the rest is', async (block, low, high, off, old, message) => {
+    page.edit(...low);
+    page.edit(...high);
+    await page.save();
+    expect(server.settings[block]).toEqual(HOUSE[block]); // each of them alone would have been accepted
+    expect(page.bar()).toBe(`Settings not saved: ${message}`);
+
+    page.edit(off, false);
+    page.edit('idleDrain', '61');
+    const expected = { ...structuredClone(server.settings), idleDrain_W: 61, [block]: { ...HOUSE[block], enabled: false } };
+    await page.save();
+    expect(server.settings).toEqual(expected);
+    expect([page.els[low[0]].value, page.els[high[0]].value]).toEqual([low[1], high[1]]);
+    expect(page.bar()).toBe(`Settings not saved: ${message}. The stored ${old} stay in force, ${OTHERS}`);
+  });
+
+  it.each(WRONG_TOGETHER)('%s: both go along with the next save, in one go once they are right', async (block, low, high, off) => {
     page.edit(...low);
     page.edit(...high);
     page.edit(off, false);
-    page.edit('idleDrain', '61');
-    const expected = { ...structuredClone(server.settings), idleDrain_W: 61 };
     await page.save();
-    expect(server.settings).toEqual(expected); // each of them alone would have been accepted
-    expect(page.bar()).toBe(`Settings not saved: ${message}`);
+    const [name, value] = block === TUNER ? ['topCap', 3.56] : ['reduceVoltage', 3.52];
+    page.edit(high[0], String(value));
+    server.requests.length = 0;
+    await page.save();
+    const [other] = Object.keys(HOUSE[block]).filter((key) => server.settings[block][key] === Number(low[1]));
+    expect(server.settings[block]).toEqual({ ...HOUSE[block], enabled: false, [name]: value, [other]: Number(low[1]) });
+    expect(server.posts()).toHaveLength(1);
+    expect(page.bar()).toBe('');
+  });
+
+  it.each([
+    // [edits, stored of them, number of messages]
+    ['three out of range', [['bccRestore', '36'], ['bccReduce', '37'], ['bccEmergency', '38']], {}, 3],
+    ['a wrong pair, and one that is wrong without them', [['bccRestore', '3.6'], ['bccReduce', '3.55'], ['bccEmergency', '3.45']], {}, 2],
+    ['a wrong pair at the top, and one that is right on its own', [['bccRestore', '3.45'], ['bccReduce', '3.62'], ['bccEmergency', '3.61']], { restoreVoltage: 3.45 }, 1],
+    ['a wrong pair, and one that needs it', [['bccRestore', '3.55'], ['bccReduce', '3.62'], ['bccEmergency', '3.61']], {}, 2],
+    ['five in the wrong order', [['bbcBottomFloor', '3.6'], ['bbcBottomTop', '3.5'], ['bbcTopStart', '3.4'], ['bbcTopCap', '3.3'], ['bbcCriticalHigh', '3.2']], {}, 3],
+  ])('%s: the switch is stored, and the requests end', async (_what, edits, also, messages) => {
+    const block = edits[0][0].startsWith('bbc') ? TUNER : LIMITER;
+    for (const edited of edits) page.edit(...edited);
+    page.edit(block === TUNER ? 'bbcEnabled' : 'bccEnabled', false);
+    await page.save();
+    expect(server.settings[block]).toEqual({ ...HOUSE[block], enabled: false, ...also });
+    expect(page.bar().split('; ')).toHaveLength(messages);
+    expect(page.bar().split('stay in force').length + page.bar().split('stays in force').length - 2).toBe(messages);
+    expect(page.bar().split(OTHERS)).toHaveLength(2); // once, at the end
+    expect(server.requests.length).toBeLessThanOrEqual(2 * (edits.length + 1));
+    for (const [control, value] of edits) if (!Object.values(also).includes(Number(value))) expect(page.els[control].value).toBe(value);
   });
 
   it.each([

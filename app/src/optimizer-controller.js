@@ -43,15 +43,15 @@ function messageNamesSetting(message, key) {
 // so the rest of these blocks is saved without it.
 const SAVED_WITHOUT_REFUSED_FIELD = ["batteryBalanceControl", "batteryChargeControl"];
 
-// The one of these `changed` fields that is refused, if it is in such a block and `message` leaves no
-// doubt. A wrong order names two thresholds: when both were changed, either can be the wrong one.
-function refusedField(message, changed) {
-  const names = message.split(/[^\w.]+/);
-  const [field, ...more] = changed.filter((name) => name.includes(".") && names.includes(name));
-  return field && more.length === 0 && SAVED_WITHOUT_REFUSED_FIELD.includes(field.split(".")[0]) ? field : null;
-}
-
 const blockOf = (field) => field.split(".")[0];
+
+// The `changed` fields of such a block that `message` refuses, in the order it names them. A wrong
+// order names two thresholds: when both were changed, either can be the wrong one, so neither is
+// saved. None: it isn't clear what is refused.
+function refusedFieldsIn(message, changed) {
+  return [...new Set(message.split(/[^\w.]+/))]
+    .filter((name) => changed.includes(name) && SAVED_WITHOUT_REFUSED_FIELD.includes(blockOf(name)));
+}
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -631,8 +631,9 @@ export function createOptimizerController({ els, services = {} }) {
   // the rest is sent again; when it names none, each key is sent on its own.
   // So one invalid field (a cleared efficiency, or a min SoC typed above the
   // max) cannot hold back a safety switch such as "Write to Victron" saved
-  // with it. Within some blocks the same goes for a single field (see
-  // refusedField). Network and server errors keep everything for the next save.
+  // with it. Within some blocks the same goes for a single field, or for two in
+  // the wrong order (see refusedFieldsIn). Network and server errors keep
+  // everything for the next save.
   async function saveKeys(keys, form, fields) {
     const result = { saved: [], failures: [], stored: null, refusedOver: new Map(), refusedFields: new Set() };
     const changedOf = (key) => fields.get(key).filter((field) => !result.refusedFields.has(field));
@@ -654,12 +655,14 @@ export function createOptimizerController({ els, services = {} }) {
         if (error?.stored) shown.hear(error.stored);
         // A field that is stored as it is here can't be the wrong one.
         const suspects = changed.filter((field) => !error?.stored || !isSameField(form, error.stored, field));
-        const refused = error?.status === 400 ? refusedField(message, suspects) : null;
-        if (refused) {
+        const refused = error?.status === 400 ? refusedFieldsIn(message, suspects) : [];
+        if (refused.length > 0) {
           console.error("Failed to persist settings", error);
-          result.failures.push({ message, refused: [refused] });
-          result.refusedFields.add(refused);
-          if (error.stored) result.refusedOver.set(blockOf(refused), error.stored);
+          result.failures.push({ message, refused });
+          for (const field of refused) {
+            result.refusedFields.add(field);
+            if (error.stored) result.refusedOver.set(blockOf(field), error.stored);
+          }
           const rest = list.filter((key) => changedOf(key).length > 0);
           if (rest.length > 0) await attempt(rest);
           return;
