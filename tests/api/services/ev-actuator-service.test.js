@@ -1312,6 +1312,7 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
   let t;
   let shown;   // what Home Assistant shows for the switch
   let answers; // what Home Assistant does with a start: an error, or null when the car starts
+  let stopsFail;
   let log;     // [minute, service] of every call
   let told;    // [minute, news] of every message the alarm got
   let car;     // the decision's view of the car
@@ -1323,6 +1324,7 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
     t = NOW;
     shown = 'off';
     answers = refusal;
+    stopsFail = false;
     log = [];
     told = [];
     car = { liveSoc_percent: 40, targetSoc_percent: 80 };
@@ -1331,7 +1333,7 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
     fetchHaEntityState.mockImplementation(async () => ({ state: shown }));
     callHaService.mockImplementation(async ({ service }) => {
       log.push([(t - NOW) / MIN, service]);
-      const error = service === 'turn_on' ? answers() : null;
+      const error = service === 'turn_on' ? answers() : stopsFail && refusal();
       if (error) throw error;
       shown = service === 'turn_on' ? 'on' : 'off';
     });
@@ -1481,6 +1483,26 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
     await tick();
     expect(log.at(-1)).toEqual([minute, 'turn_off']);
     expect(news()).toBe('over');
+  });
+
+  it('the new starts of a car that had stopped by itself, and stops, do not count for the next block', async () => {
+    answers = () => null;
+    await ticks(5);
+    shown = 'off'; // from minute 6
+    answers = refusal;
+    stopsFail = true;
+    await ticks(9);
+    expect(starts()).toEqual([1, 11, 12, 14]);
+    wants(false);
+    await ticks(15);
+    expect(log.filter(([, service]) => service === 'turn_off').length).toBe(4); // then the "off" proves it
+    log.length = 0;
+    wants(true);
+    await ticks(18);
+    expect(starts().length).toBe(6);
+    expect(told).toEqual([]);
+    await tick();
+    expect(told.length).toBe(1);
   });
 
   it('the refused new starts of a car that had stopped by itself have their own message', async () => {
