@@ -1597,6 +1597,62 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
     await ticks(60);
     expect(new Set(told.map(([, { title }]) => title))).toEqual(new Set(['OptiVolt: the car has stopped charging']));
   });
+
+  describe('when a start is accepted after all, but the car does not charge', () => {
+    const REFUSED = 'OptiVolt: the car does not start charging';
+    const STOPPED = 'OptiVolt: the car has stopped charging';
+    /** The titles in the order in which they came, each with the minute of the first tick. */
+    const cases = () => told.filter(([, { title }], i) => title !== told[i - 1]?.[1].title).map(([minute, { title }]) => [minute, title]);
+    /** Refused up to 23 minutes; at 28 Home Assistant says OK and does nothing; the new starts from 34 on are refused. */
+    const giveUp = async () => {
+      await ticks(27);
+      callHaService.mockImplementationOnce(async ({ service }) => { log.push([(t - NOW) / MIN, service]); });
+      await ticks(20);
+      expect(starts().slice(6)).toEqual([23, 28, 34, 35, 37, 41]);
+    };
+
+    it('the owner is told that OptiVolt has given up, and not that it goes on trying', async () => {
+      await giveUp(); // the last try can show until minute 46
+      expect(cases()).toEqual([[19, REFUSED], [46, STOPPED]]);
+      expect(told.at(-1)[1].message).toContain('OptiVolt does not try again before the next planned block.');
+      await ticks(8 * 60);
+      expect(starts().length).toBe(12);
+      expect(cases().length).toBe(2);
+    });
+
+    it('and that stays so while the switch shows nothing for a moment', async () => {
+      await giveUp();
+      for (const state of ['unavailable', 'off', 'unknown', 'off']) {
+        shown = state;
+        await ticks(10);
+      }
+      expect(cases()).toEqual([[19, REFUSED], [46, STOPPED]]);
+    });
+
+    it('in the next block it tries every 5 minutes again, and the owner is told so', async () => {
+      await giveUp();
+      wants(false);
+      await ticks(60);
+      expect(cases().length).toBe(2);
+      wants(true);
+      const minute = (t - NOW) / MIN;
+      await ticks(30);
+      expect(cases()).toEqual([[19, REFUSED], [46, STOPPED], [minute, REFUSED]]);
+      expect(told.at(-1)[1].message).toContain('OptiVolt goes on trying every 5 minutes for as long as the plan wants to charge.');
+      expect(starts().slice(12)).toEqual([0, 1, 3, 7, 12, 17, 22, 27].map((n) => minute + n));
+    });
+
+    it('also in the same block, when the fail-safe has switched the charger off and OptiVolt starts it anew', async () => {
+      loadSettings.mockResolvedValue(settings({ evFailSafeMode: 'stop' }));
+      await giveUp();
+      fetchHaEntityState.mockRejectedValueOnce(new Error('HA down')).mockRejectedValueOnce(new Error('HA down')).mockRejectedValueOnce(new Error('HA down'));
+      await ticks(3);
+      expect(log.at(-1)[1]).toBe('turn_off');
+      await tick();
+      expect(log.at(-1)[1]).toBe('turn_on');
+      expect(cases().map(([, title]) => title)).toEqual([REFUSED, STOPPED, REFUSED]);
+    });
+  });
 });
 
 describe('ev-actuator — control loop lifecycle', () => {

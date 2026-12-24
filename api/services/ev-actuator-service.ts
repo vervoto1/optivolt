@@ -116,7 +116,7 @@ let isSending = false;
 // A boot seed is a guess when the switch showed nothing. Up to this time a charge of our own can still turn up.
 let seedUnsureUntilMs = 0;
 /** The planned block that is going on: every tick without a break on which the car should charge. */
-const newBlock = () => ({ offSinceMs: null as number | null, isStoppedByHand: false, newStart: null as NewStart | null });
+const newBlock = () => ({ offSinceMs: null as number | null, isStoppedByHand: false, newStart: null as NewStart | null, hasGivenUp: false });
 let block = newBlock();
 let lastNewStart: NewStart | null = null;
 /**
@@ -336,7 +336,12 @@ function isRefusing(nowMs: number): boolean {
 
 /** What there is to tell the owner about the car, if anything. */
 function trouble(decision: EvDecision, ownCharge: ReturnType<typeof checkOwnCharge>, nowMs: number): OwnerMessage | null {
-  if (ownCharge === 'failed') return stoppedMessage(block.newStart!, decision);
+  if (ownCharge === 'failed') {
+    block.hasGivenUp = true;
+    return stoppedMessage(block.newStart!, decision);
+  }
+  // It has given up, also while the switch shows nothing for a moment: "goes on trying" would not be true.
+  if (block.hasGivenUp && lastCommand?.on) return null;
   return decision.is_charging && isBelowTarget(decision, 2) && isRefusing(nowMs) ? refusedMessage(decision) : null;
 }
 

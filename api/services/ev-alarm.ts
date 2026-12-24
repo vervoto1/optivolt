@@ -2,7 +2,8 @@
  * Tells the owner that the car doesn't charge although the plan wants it to: it
  * refuses to start, or it stopped by itself and starting it again did not help.
  * A Home Assistant notification and, when a notify service is set, one phone
- * message, both once per incident.
+ * message, both once per incident. When the one turns into the other during an
+ * incident, only the text of the notification changes.
  *
  * ev-actuator-service.ts says at every tick what there is to tell. It does not
  * wait for this, so a Home Assistant that hangs cannot hold up a stop.
@@ -24,11 +25,14 @@ let alarm: (OwnerMessage & { notified: boolean }) | null = null;
 let told: { isShown: boolean; isPhoned: boolean } | null = null;
 let isBusy = false;
 
-/** `news`: a message while there is something to tell, 'over' while there is certainly nothing, null for no news. Never rejects. */
+/**
+ * `news`: a message while there is something to tell, 'over' while there is certainly nothing, null for no news.
+ * The title says which case it is: a message with the same title is no news. Never rejects.
+ */
 export async function updateEvAlarm(settings: Settings, news: OwnerMessage | 'over' | null): Promise<void> {
   if (news === 'over') {
     alarm = null;
-  } else if (news && !alarm) {
+  } else if (news && news.title !== alarm?.title) {
     alarm = { ...news, notified: false };
     console.error(`[${TAG}] ${news.title}. ${news.message}`);
   }
@@ -51,7 +55,7 @@ async function tell(settings: Settings, due: NonNullable<typeof alarm>, { isPhon
     await storeTold({ isShown: true, isPhoned });
     due.notified = await callHa(settings, TAG, 'notification', 'persistent_notification.create', { title, message, notification_id: NOTIFICATION_ID });
   }
-  // Not when it was over before Home Assistant answered.
+  // Not when it was over, or the other case, before Home Assistant answered.
   if (due.notified && !isPhoned && alarm === due && settings.planAlarmNotifyService
       && await sendToPhone(settings, TAG, settings.planAlarmNotifyService, { title, message })) {
     await storeTold({ isShown: true, isPhoned: true });
