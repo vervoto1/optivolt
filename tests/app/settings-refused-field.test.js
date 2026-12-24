@@ -275,6 +275,20 @@ it('a refusal that names no field holds back the block, as before', async () => 
   expect(server.settings[LIMITER]).toEqual({ ...HOUSE[LIMITER], reduceVoltage: 3.51, enabled: false });
 });
 
+it('an error that names a field but is no refusal is none: everything waits for the next save', async () => {
+  const error = `Bad gateway: ${RANGE}`;
+  server.on = ({ method }) => (method === 'POST' ? { ok: false, status: 502, headers: new Headers(), text: async () => JSON.stringify({ error }) } : undefined);
+  page.edit('bccReduce', '3.51');
+  page.edit('bccEnabled', false);
+  await page.save();
+  expect(server.posts()).toHaveLength(1);
+  expect(page.bar()).toBe(`Settings not saved: ${error}`);
+  server.on = () => undefined;
+  await page.save();
+  expect(server.settings[LIMITER]).toEqual({ ...HOUSE[LIMITER], reduceVoltage: 3.51, enabled: false });
+  expect(page.bar()).toBe('');
+});
+
 describe('what the message says about a function that goes on with the stored number', () => {
   const inForce = (value) => `Settings not saved: ${RANGE}. The stored ${value} V stays in force, ${OTHERS}`;
 

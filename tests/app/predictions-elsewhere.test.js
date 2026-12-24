@@ -298,6 +298,16 @@ describe('the prediction settings', () => {
     expect(server.prediction.pvConfig).toEqual({ ...pvConfig, historyDays: 30, pvSensor: 'Solar Generation' });
   });
 
+  it('that sensor can also be the very first thing somebody chooses', async () => {
+    const sensors = [...STORED.sensors, { id: 'sensor.solar', name: 'Solar Generation' }];
+    const pvConfig = { ...STORED.pvConfig, pvSensor: 'Gone' };
+    server.prediction = { ...server.prediction, sensors, pvConfig };
+    await open();
+    type('pred-pv-sensor', 'Solar Generation');
+    await saved();
+    expect(server.prediction.pvConfig).toEqual({ ...pvConfig, pvSensor: 'Solar Generation' });
+  });
+
   it('stores nothing when a login page answers the read', async () => {
     await open();
     server.on = ({ method }) => (method === 'GET' ? { ok: true, status: 200, headers: new Headers(), text: async () => '<html>Log in</html>' } : undefined);
