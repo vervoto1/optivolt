@@ -90,6 +90,30 @@ describe('redrawing a chart', () => {
     expect(visible(canvas._chart)).toEqual([first, second]);
   });
 
+  it('closes the box of the "i" at a negative sell price with the chart it belongs to', () => {
+    const box = () => document.querySelector('.ov-icon-tt');
+    const moveOverIcon = () => {
+      const chart = canvas._chart;
+      chart.resize(600, 200); // jsdom has no layout, so the chart starts at 0 x 0
+      chart.draw();
+      const { left, right, top } = chart.chartArea;
+      for (let x = left; x < right && box()?.style.opacity !== '1'; x += 4) {
+        chart.notifyPlugins('afterEvent', { event: { type: 'mousemove', x, y: top + 13 } });
+      }
+    };
+    const negative = rows(0, 10).map((r, i) => (i > 3 && i < 9 ? { ...r, ec: -5, pv2g: 900 } : r));
+    drawFlowsBarStackSigned(canvas, negative);
+    moveOverIcon();
+    expect([box().style.opacity, canvas.style.cursor]).toEqual(['1', 'help']);
+
+    drawFlowsBarStackSigned(canvas, rows(1, 10));
+    expect([box().style.opacity, canvas.style.cursor]).toEqual(['0', '']);
+
+    drawFlowsBarStackSigned(canvas, negative);
+    moveOverIcon();
+    expect([box().style.opacity, canvas.style.cursor]).toEqual(['1', 'help']);
+  });
+
   it('leaves one chart per canvas', () => {
     for (let i = 0; i < 20; i++) drawPricesStepLines(canvas, rows(i, 10));
     expect(Object.keys(Chart.instances)).toHaveLength(1);
