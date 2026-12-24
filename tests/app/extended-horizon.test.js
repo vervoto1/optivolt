@@ -15,6 +15,7 @@ import { setDisplayTimeZone } from '../../app/src/time-zone.js';
 import { getElements, wireGlobalInputs } from '../../app/src/ui-binding.js';
 import { hydrateSettingsKeys, hydrateUI, snapshotUI, updateSummaryUI } from '../../app/src/state.js';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
+import { edit } from './person.js';
 
 // Thu 15 Oct 2026 00:00 and Sun 18 Oct 2026 00:00, Europe/Amsterdam (CEST).
 const FIRM_END_MS = Date.parse('2026-10-14T22:00:00Z');
@@ -280,8 +281,7 @@ describe('multi-day horizon settings on the real page', () => {
     const onInput = vi.fn(() => controller.queuePersistSnapshot());
     wireGlobalInputs(els, { onInput, onRun: vi.fn(), updateTerminalCustomUI: () => {} });
 
-    els.extendedHorizonRiskMargin.value = '2.5';
-    els.extendedHorizonRiskMargin.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(els.extendedHorizonRiskMargin, '2.5');
 
     await vi.waitFor(() => expect(saveConfig).toHaveBeenCalled());
     expect(saveConfig.mock.calls[0][0]).toEqual({ extendedHorizon: { ...HORIZON, riskMargin_cents_per_kWh: 2.5 } });

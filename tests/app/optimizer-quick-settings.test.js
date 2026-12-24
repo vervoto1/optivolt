@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { edit } from './person.js';
 import {
   initOptimizerQuickSettings,
   normalizeQuickSettingIds,
@@ -101,8 +102,7 @@ describe('optimizer quick settings', () => {
     const block = document.querySelector('#block-feedin-negative-prices');
     const blockMirror = document.querySelector('#optimizer-quick-blockFeedInOnNegativePrices');
 
-    minSocMirror.value = '35';
-    minSocMirror.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(minSocMirror, '35');
     expect(minSoc.value).toBe('35');
 
     modeMirror.value = 'max';
@@ -113,8 +113,7 @@ describe('optimizer quick settings', () => {
     blockMirror.dispatchEvent(new Event('change', { bubbles: true }));
     expect(block.checked).toBe(true);
 
-    minSoc.value = '42';
-    minSoc.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(minSoc, '42');
     expect(minSocMirror.value).toBe('42');
 
     mode.value = 'zero';
@@ -152,8 +151,7 @@ describe('optimizer quick settings', () => {
     const minSocMirror = document.querySelector('#optimizer-quick-minSoc_percent');
     minSoc.addEventListener('input', onInput);
 
-    minSocMirror.value = '30';
-    minSocMirror.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(minSocMirror, '30');
 
     expect(minSoc.value).toBe('30');
     expect(onInput).toHaveBeenCalledTimes(1);

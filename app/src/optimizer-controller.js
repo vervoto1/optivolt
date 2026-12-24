@@ -11,7 +11,7 @@ import { showSaveStatus } from "./save-status.js";
 import { serverNowMs } from "./server-clock.js";
 import { fetchLastPlan, fetchPlanStatus, fetchStoredSettings, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
-import { isBlock, isSameField, mayBeStored, textOf } from "./form-save.js";
+import { formSavesDone, isBlock, isNumberField, isSameField, mayBeStored, textOf } from "./form-save.js";
 import {
   hydrateSettingsKeys,
   isCvThresholdHalfTyped,
@@ -105,26 +105,21 @@ export function createOptimizerController({ els, services = {} }) {
   let unsentError = null;
   // Settings keys the user edited in this tab and that no successful save
   // has carried yet, each with the generation of its latest edit. A save
-  // sends the form's current value for exactly these keys, whatever value the
-  // server may hold: a field the user never touched here is never sent, so a
-  // value the server changed on its own (rebalancing switched off after a hold
-  // cycle, stepSize_m or system limits from a VRM refresh, an edit in another
-  // tab) is not reverted by a form that still shows the old one, and a value
-  // the user did set is always sent, even when it matches an older one.
+  // sends the form's current value for exactly these keys: a field the user
+  // never touched here is never sent, so a value the server changed on its own
+  // (rebalancing switched off after a hold cycle, stepSize_m or system limits
+  // from a VRM refresh, an edit in another tab) is not reverted by a form that
+  // still shows the old one. A number that is stored already is no change.
   // Of a setting that is saved as one block only the fields that differ from
   // what the form showed are the user's; saveConfig takes the rest from the
   // server.
   const dirtyKeys = new Map();
   let editGeneration = 0;
-  // The fields of blocks that were edited since the last save started, and every number field that was emptied.
+  // The fields of blocks and the number fields that were edited since the last save started.
   const editedFields = new Set();
   // Blocks with a refused field whose other changes are saved: they go on with a mix of new values
   // and the stored one, and the message says so for as long as the field is refused.
   const savedAroundRefused = new Set();
-  // The fields of which an edit asks for a new plan.
-  const fieldsToPlan = new Set();
-  let planIsBehind = false; // such a field was stored, or may be, and no plan was started since
-  let savesToDo = 0; // running or waiting for their turn
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
@@ -144,17 +139,10 @@ export function createOptimizerController({ els, services = {} }) {
     void persistConfig();
   }, 600);
 
-  // An edit that changes the plan. Emptying a number field changes nothing, and takes back an edit of
-  // that field that was still waiting. If the save that follows has something else to store that asks
-  // for a plan, it makes one (see persistConfig).
-  function solveAfterEdit(control) {
-    const fields = deps.settingsFieldsForElement(els, control);
-    if (fields.some(shown.isEmptied)) {
-      debounceRun.cancel();
-      return;
-    }
-    for (const field of fields) fieldsToPlan.add(field);
-    debounceRun();
+  // After an edit of a setting that the plan depends on. A number that was emptied, or that is what it
+  // was, makes no plan, unless another change is still waiting to be saved.
+  function solveAfterEdit() {
+    if (unsavedFields(deps.snapshotUI(els)).length > 0) debounceRun();
   }
 
   async function onRun() {
@@ -183,7 +171,7 @@ export function createOptimizerController({ els, services = {} }) {
       // rejection must stay on screen though: the success label below would
       // otherwise replace it, and every later edit would be dropped unseen.
       settingsError = await savePendingConfig();
-      planIsBehind = false;
+      await formSavesDone(); // a plan can make its forecasts with the settings of the Predictions tab
 
       const updateData = !!els.updateDataBeforeRun?.checked;
       writeToVictron = !!els.pushToVictron?.checked;
@@ -291,8 +279,8 @@ export function createOptimizerController({ els, services = {} }) {
     if (!els.status) return;
     const { label, nonOptimal, failures } = planStatus;
     const ageMs = planAgeMs();
-    // Not a number that is still being typed.
-    if (!dirtyKeys.has("autoCalculate")) planInterval_m = Number(els.autoCalcInterval?.value) || planInterval_m;
+    // Not one that isn't saved yet.
+    if (!dirtyKeys.has("autoCalculate")) planInterval_m = Number(textOf(els.autoCalcInterval)) || planInterval_m;
     const old = Number.isFinite(ageMs) && ageMs > 2 * planInterval_m * 60_000;
     const more = failures.length > 1 ? ` (+${failures.length - 1} more)` : "";
     els.status.textContent = label
@@ -476,11 +464,7 @@ export function createOptimizerController({ els, services = {} }) {
 
   // Mark settings keys as edited by the user in this tab.
   function markSettingsDirty(...keys) {
-    for (const key of keys) {
-      dirtyKeys.set(key, ++editGeneration);
-      // The user's value now wins over a server value waiting to be shown.
-      pendingRefill.delete(key);
-    }
+    for (const key of keys) dirtyKeys.set(key, ++editGeneration);
   }
 
   // The settings fields of a control: those read from it, or, for a pinned
@@ -504,10 +488,13 @@ export function createOptimizerController({ els, services = {} }) {
   }
 
   // The fields of `key` that the user edited and that `form`, the form as it
-  // is now, still holds a change in.
+  // is now, still holds a change in. A number that is stored already is no change.
   function changedFields(form, key) {
-    return isBlock(form[key]) ? shown.changed({ [key]: form[key] }) : [key];
+    if (isBlock(form[key])) return shown.changed({ [key]: form[key] });
+    return typeof form[key] === "number" && shown.isStored(form, key) ? [] : [key];
   }
+
+  const unsavedFields = (form) => [...dirtyKeys.keys()].flatMap((key) => changedFields(form, key));
 
   // Listen (capturing, so before any control's own handler queues a save)
   // for user edits anywhere under `root` and mark the settings keys read
@@ -518,7 +505,7 @@ export function createOptimizerController({ els, services = {} }) {
   function trackSettingsEdits(root = document) {
     const onEdit = (event) => {
       const fields = deps.settingsFieldsForElement(els, event.target);
-      const emptied = fields.filter(shown.isEmptied);
+      const emptied = fields.filter(shown.hasNoValue);
       if (emptied.length > 0) {
         // No edit, and the end of one of this field that isn't saved yet.
         for (const field of emptied) {
@@ -529,8 +516,10 @@ export function createOptimizerController({ els, services = {} }) {
       }
       markSettingsDirty(...deps.settingsKeysForElement(els, event.target));
       for (const field of fields) {
+        // Another setting of its own is saved whatever it holds.
+        if (!field.includes(".") && !isNumberField(event.target)) continue;
         // Half a CV threshold can't be read: no value yet, and nothing to put back.
-        if (!field.includes(".") || (field === "cvPhase.thresholds" && isCvThresholdHalfTyped(els))) continue;
+        if (field === "cvPhase.thresholds" && isCvThresholdHalfTyped(els)) continue;
         shown.edited([field]);
         editedFields.add(field);
       }
@@ -538,12 +527,11 @@ export function createOptimizerController({ els, services = {} }) {
     root.addEventListener("input", onEdit, true);
     root.addEventListener("change", onEdit, true);
     root.addEventListener("focusout", (event) => {
-      const isWaiting = (field) => pendingRefill.has(field) || shown.isEmptied(field);
+      const isWaiting = (field) => pendingRefill.has(field);
       const left = [...fieldsOfControl(event.target)].filter(isWaiting);
-      if (left.length === 0) return;
       // Run once focus has moved on, so the next focused control is known.
       setTimeout(() => {
-        for (const field of left.filter(isWaiting)) showAgain(field, deps.snapshotUI(els));
+        for (const field of left.filter(isWaiting)) refillFields(pendingRefill.get(field), [field]);
       }, 0);
     }, true);
   }
@@ -555,9 +543,7 @@ export function createOptimizerController({ els, services = {} }) {
   // to the error message when the save failed, else null (also when there was
   // nothing to save).
   function savePendingConfig() {
-    savesToDo += 1;
     const run = saveChain.then(saveDirtySettings).then((settingsError) => {
-      savesToDo -= 1;
       // On every tab: a refused field keeps the typed value, and the status line
       // is on the Optimizer tab only. Goes away with the save that carries
       // everything again.
@@ -612,9 +598,7 @@ export function createOptimizerController({ els, services = {} }) {
     }
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
-    shown.saving(keys.flatMap((key) => fields.get(key)));
-    const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields)
-      .finally(() => shown.saving([]));
+    const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields);
 
     for (const key of saved) {
       const sent = fields.get(key).filter((field) => !refusedFields.has(field));
@@ -661,11 +645,11 @@ export function createOptimizerController({ els, services = {} }) {
     editedFields.clear();
   }
 
-  // Fill `field` with a value that was held back, or else as it was. An emptied
-  // number: with what the page last heard.
+  // Fill `field` with a value that was held back, or else as it was. A number that
+  // was emptied, or that is stored already: with what the page last heard.
   function showAgain(field, form) {
     const heldBack = pendingRefill.get(field);
-    refillFields(shown.isEmptied(field)
+    refillFields(shown.isStored(form, field)
       ? shown.withStored(heldBack ?? form, [field])
       : heldBack ?? shown.withShown(form, field), [field]);
   }
@@ -681,8 +665,6 @@ export function createOptimizerController({ els, services = {} }) {
   async function saveKeys(keys, form, fields) {
     const result = { saved: [], failures: [], stored: null, refusedOver: new Map(), refusedFields: new Set() };
     const changedOf = (key) => fields.get(key).filter((field) => !result.refusedFields.has(field));
-    // These fields are stored, or may be.
-    const planFor = (stored) => { planIsBehind ||= stored.some((field) => fieldsToPlan.has(field)); };
     const attempt = async (list) => {
       const patch = {};
       for (const key of list) patch[key] = form[key];
@@ -691,7 +673,6 @@ export function createOptimizerController({ els, services = {} }) {
         const response = await (list.some((key) => isBlock(form[key])) ? deps.saveConfig(patch, changed) : deps.saveConfig(patch));
         result.saved.push(...list);
         for (const key of list) result.refusedOver.delete(key); // read before this save
-        planFor(changed);
         shown.hear(form, changed);
         if (response?.settings && typeof response.settings === "object") {
           result.stored = response.settings;
@@ -717,10 +698,8 @@ export function createOptimizerController({ els, services = {} }) {
         if (error?.status !== 400 || list.length === 1) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: list, message });
-          if (mayBeStored(error)) {
-            planFor(changed);
-            shown.forget(changed);
-          } else if (error.stored) result.refusedOver.set(list[0], error.stored);
+          if (mayBeStored(error)) shown.forget(changed);
+          else if (error.stored) result.refusedOver.set(list[0], error.stored);
           return;
         }
         const named = list.filter((key) => messageNamesSetting(message, key));
@@ -748,7 +727,7 @@ export function createOptimizerController({ els, services = {} }) {
   function refillFields(settings, fields) {
     const editing = fieldsBeingEdited();
     const form = deps.snapshotUI(els);
-    const unsaved = new Set([...dirtyKeys.keys()].flatMap((key) => changedFields(form, key)));
+    const unsaved = new Set(unsavedFields(form));
     const refill = [];
     for (const field of fields) {
       if (unsaved.has(field) || shown.isLost(field)) continue;
@@ -780,9 +759,6 @@ export function createOptimizerController({ els, services = {} }) {
       els.status.textContent = `Settings error: ${settingsError}`;
       els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
     }
-    // Saved without a run of its own, such as a change that had failed before and went along. The
-    // last save in the queue sees to the plan: a run in it makes one anyway.
-    if (planIsBehind && savesToDo === 0) debounceRun();
   }
 
   function queuePersistSnapshot() {

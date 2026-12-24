@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settingsFieldsForElement, snapshotUI } from '../../app/src/state.js';
 import { fakeServer, openPage, pageHtml } from './settings-pages.js';
+import { leave, typeIn } from './person.js';
 import defaultSettings from '../../api/defaults/default-settings.json';
 
 let server;
@@ -90,25 +91,24 @@ describe('an edit that the form reads as the value it already had', () => {
 
   it('is left alone while the cursor is in it, and shows the stored value when it is left', async () => {
     const page = openPage(server, { doc: document });
-    focus(page.els.autoCalcInterval);
-    page.edit('autoCalcInterval', '0'); // on the way to 05
+    typeIn(page.els.autoCalcInterval, '0'); // on the way to 05
     await page.save();
     expect(page.els.autoCalcInterval.value).toBe('0');
-    page.els.autoCalcInterval.blur();
-    await afterFocusMoved();
+    leave(page.els.autoCalcInterval);
+    await page.save(); // as main.js does then
     expect(page.els.autoCalcInterval.value).toBe('15');
     expect(server.requests).toEqual([]);
   });
 
   it('can still become another number while the cursor is in it', async () => {
     const page = openPage(server, { doc: document });
-    focus(page.els.autoCalcInterval);
-    page.edit('autoCalcInterval', '0');
+    typeIn(page.els.autoCalcInterval, '0');
     await page.save();
-    page.edit('autoCalcInterval', '05');
+    typeIn(page.els.autoCalcInterval, '05');
     await page.save();
-    page.els.autoCalcInterval.blur();
-    await afterFocusMoved();
+    expect(server.requests).toEqual([]);
+    leave(page.els.autoCalcInterval);
+    await page.save();
     expect(server.settings.autoCalculate.intervalMinutes).toBe(5);
     expect(page.els.autoCalcInterval.value).toBe('5');
   });
@@ -119,11 +119,11 @@ describe('an edit that the form reads as the value it already had', () => {
     focus(page.els.autoCalcInterval);
     page.edit('autoCalcUpdateData', false);
     await page.save();
-    page.edit('autoCalcInterval', '0'); // reads as the 15 that this field still shows
+    typeIn(page.els.autoCalcInterval, '0'); // reads as the 15 that this field still shows
     await page.save();
     expect(page.els.autoCalcInterval.value).toBe('0');
-    page.els.autoCalcInterval.blur();
-    await afterFocusMoved();
+    leave(page.els.autoCalcInterval);
+    await page.save();
     expect(page.els.autoCalcInterval.value).toBe('30');
     expect(server.settings.autoCalculate).toMatchObject({ intervalMinutes: 30, updateData: false });
   });
@@ -141,15 +141,13 @@ describe('an edit that the form reads as the value it already had', () => {
 
   it('shows the number that was saved after it, also when the server does not say what it stored', async () => {
     const page = openPage(server, { doc: document });
-    focus(page.els.autoCalcInterval);
-    page.edit('autoCalcInterval', '0');
+    typeIn(page.els.autoCalcInterval, '0');
     await page.save();
     server.on = ({ method }) => (method === 'POST' ? { ok: true, status: 200, headers: new Headers(), text: async () => '{}' } : undefined);
-    page.edit('autoCalcInterval', '05');
+    typeIn(page.els.autoCalcInterval, '05');
+    leave(page.els.autoCalcInterval);
     await page.save();
     expect(server.posts()).toHaveLength(1);
-    page.els.autoCalcInterval.blur();
-    await afterFocusMoved();
     expect(Number(page.els.autoCalcInterval.value)).toBe(5);
   });
 

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hydrateUI, snapshotUI } from '../../app/src/state.js';
 import { initOptimizerQuickSettings } from '../../app/src/optimizer-quick-settings.js';
+import { leave as leaveField, typeIn } from './person.js';
 import { fakeServer, openPage, pageHtml, store } from './settings-pages.js';
 import defaultSettings from '../../api/defaults/default-settings.json';
 
@@ -29,6 +30,7 @@ function block(key, change) { return { [key]: { ...defaultSettings[key], ...chan
 
 let server;
 let page;
+let edits;
 const afterFocusMoved = () => new Promise((resolve) => setTimeout(resolve, 0));
 const methods = () => server.requests.filter(({ path }) => path === '/settings').map(({ method }) => method);
 const answer = (status, body) => ({ ok: status < 400, status, headers: new Headers(), text: async () => JSON.stringify(body) });
@@ -39,6 +41,10 @@ function open(settings, services) {
   for (const panel of document.querySelectorAll('.panel-hidden')) panel.classList.remove('panel-hidden');
   server = fakeServer(settings);
   page = openPage(server, { doc: document, services });
+  // As in main.js: an edit is saved.
+  const { controller } = page;
+  edits = () => controller.queuePersistSnapshot();
+  document.addEventListener('input', edits);
 }
 
 beforeEach(() => {
@@ -48,6 +54,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  document.removeEventListener('input', edits);
   document.documentElement.innerHTML = '<head></head><body></body>';
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -57,10 +64,8 @@ function focus(el) {
   el.focus();
   expect(document.activeElement).toBe(el);
 }
-/** As a browser does it: a changed field fires `change` when it is left. */
 async function leave(el) {
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  el.blur();
+  leaveField(el);
   await afterFocusMoved();
 }
 
@@ -104,7 +109,7 @@ describe.each(numbers)('%s', (name) => {
     const el = page.els[name];
     const [before, stored] = [el.value, structuredClone(server.settings)];
     focus(el);
-    page.edit(name, '');
+    typeIn(el, '');
     await page.save();
     expect(el.value).toBe(''); // he is still in it
     await page.controller.onRun(); // Recompute, with Ctrl+Enter
@@ -118,8 +123,7 @@ describe.each(numbers)('%s', (name) => {
 
   it('emptied and left at once: the stored number is there before any save', async () => {
     const before = page.els[name].value;
-    focus(page.els[name]);
-    page.edit(name, '');
+    typeIn(page.els[name], '');
     await leave(page.els[name]);
     expect(page.els[name].value).toBe(before);
     await page.save();
@@ -128,12 +132,13 @@ describe.each(numbers)('%s', (name) => {
 
   it('emptied, and then another number: that one is saved, as if it had been typed at once', async () => {
     const { value, settings } = another(name);
-    focus(page.els[name]);
-    page.edit(name, '');
+    typeIn(page.els[name], '');
     await page.save();
-    page.edit(name, value);
+    typeIn(page.els[name], value);
     await page.save();
+    expect(methods()).toEqual([]);
     await leave(page.els[name]);
+    await page.save();
     expect(server.settings).toEqual(settings);
     expect(page.bar()).toBe('');
   });
@@ -185,9 +190,8 @@ describe('what still counts', () => {
   it('a number that was never stored stays empty, without a request', async () => {
     open();
     expect(page.els.evMaxPrice.value).toBe('');
-    focus(page.els.evMaxPrice);
-    page.edit('evMaxPrice', '5');
-    page.edit('evMaxPrice', '');
+    typeIn(page.els.evMaxPrice, '5');
+    typeIn(page.els.evMaxPrice, '');
     await page.save();
     await leave(page.els.evMaxPrice);
     await page.save();
@@ -215,7 +219,6 @@ describe('an emptied field and the rest of the page', () => {
       for (const [what, shows] of [['unheard', value], ['lost', old]]) {
         open(HOUSE);
         server.on = ({ method }) => (method === 'POST' ? what : undefined);
-        focus(page.els[name]);
         page.edit(name, value);
         await page.save();
         expect(page.bar()).toBe('Settings not saved: Failed to fetch');
@@ -225,7 +228,6 @@ describe('an emptied field and the rest of the page', () => {
         server.on = () => 'lost';
         page.edit(name, '');
         await page.save();
-        await leave(page.els[name]);
         expect([page.els[name].value, page.bar()]).toEqual(['', 'Settings not saved: Failed to fetch']);
 
         server.on = () => undefined;
@@ -262,12 +264,10 @@ describe('an emptied field and the rest of the page', () => {
       let release;
       const gate = new Promise((resolve) => { release = resolve; });
       server.on = ({ method }) => (method === 'POST' ? (answer ? gate.then(() => answer) : { late: gate }) : undefined);
-      focus(page.els[name]);
       page.edit(name, value);
       const first = page.save();
       await vi.waitFor(() => expect(server.posts()).toHaveLength(1));
       page.edit(name, '');
-      await leave(page.els[name]);
       const shown = page.els[name].value;
       meanwhile();
       const second = page.save();
@@ -336,7 +336,7 @@ describe('an emptied field and the rest of the page', () => {
     page.edit('bccDryRun', true);
     await page.save();
     expect(page.els.bccReduce.value).toBe('3.51');
-    page.edit('bccReduce', '');
+    typeIn(page.els.bccReduce, '');
     await leave(page.els.bccReduce);
     expect(page.els.bccReduce.value).toBe('3.55');
     await page.save();
@@ -372,11 +372,9 @@ describe('an emptied field and the rest of the page', () => {
       selectionInput: page.els.optimizerQuickSettingsSelection, section: page.els.optimizerQuickSettingsSection, body: page.els.optimizerQuickSettingsBody,
     });
     const copy = document.getElementById('optimizer-quick-dischargeEfficiency_percent');
-    focus(copy);
-    copy.value = '';
-    copy.dispatchEvent(new Event('input', { bubbles: true }));
+    typeIn(copy, '');
     await page.save();
-    expect([copy.value, page.els.etaD.value]).toEqual(['', '']);
+    expect([copy.value, page.els.etaD.value]).toEqual(['', '94']);
     await leave(copy);
     expect([copy.value, page.els.etaD.value, methods(), page.bar()]).toEqual(['94', '94', [], '']);
   });
@@ -391,8 +389,7 @@ describe('an emptied field and the rest of the page', () => {
 
   it('a refresh from VRM is what is stored from then on', async () => {
     page.controller.hydrateServerSettings({ ...server.settings, maxChargePower_W: 9000 });
-    focus(page.els.pchg);
-    page.edit('pchg', '');
+    typeIn(page.els.pchg, '');
     await leave(page.els.pchg);
     expect([page.els.pchg.value, methods()]).toEqual(['9000', []]);
   });
@@ -401,8 +398,7 @@ describe('an emptied field and the rest of the page', () => {
     const [renderTable, drawSocChart] = [vi.fn(), vi.fn()];
     open({ ...HOUSE, evEnabled: true }, { renderTable, drawSocChart, requestRemoteSolve: async () => ({ rows: [{ timestampMs: 0 }], summary: {} }) });
     for (const name of ['cap', 'step', 'evTargetSoc']) {
-      focus(page.els[name]);
-      page.edit(name, '');
+      typeIn(page.els[name], '');
       await page.controller.onRun();
       expect(page.els[name].value).toBe('');
       expect(renderTable.mock.lastCall[0].cfg).toEqual({ stepSize_m: 30, batteryCapacity_Wh: 35000 });

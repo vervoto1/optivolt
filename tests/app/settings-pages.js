@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import { getElements } from '../../app/src/ui-binding.js';
+import { edit } from './person.js';
 import { hydrateUI, settingsKeysForElement, snapshotUI } from '../../app/src/state.js';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
 import {
@@ -15,6 +16,7 @@ import { normalizePredictionConfigPatch } from '../../api/services/prediction-co
 import defaultSettings from '../../api/defaults/default-settings.json';
 import defaultPredictionConfig from '../../api/defaults/default-prediction-config.json';
 
+export { edit };
 export const pageHtml = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../app/index.html'), 'utf8')
   .replace(/^<!doctype html>/i, '');
 
@@ -112,13 +114,6 @@ export function openPage(server, { doc = new DOMParser().parseFromString(pageHtm
     bar: () => (els.saveStatus.hidden ? '' : els.saveStatus.textContent),
     edit: (control, value) => edit(els[control], value),
   };
-}
-
-/** What a person does: change a control, which fires its event. */
-export function edit(el, value) {
-  if (el.type === 'checkbox') el.checked = value;
-  else el.value = value;
-  el.dispatchEvent(new Event(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
 }
 
 function candidates(el) {

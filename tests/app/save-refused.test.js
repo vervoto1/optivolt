@@ -15,6 +15,7 @@ import {
   mergeSettings, normalizeSettings, sanitizeSettingsResponse, validateSettingsPatch,
 } from '../../api/services/settings-schema.ts';
 import defaultSettings from '../../api/defaults/default-settings.json';
+import { edit } from './person.js';
 
 const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../app/index.html'), 'utf8');
 
@@ -55,8 +56,7 @@ afterEach(() => {
 });
 
 async function type(name, value) {
-  els[name].value = value;
-  els[name].dispatchEvent(new Event('input', { bubbles: true }));
+  edit(els[name], value);
   await controller.persistConfig();
 }
 
@@ -137,10 +137,8 @@ describe('the settings cards on the Predictions tab', () => {
     vi.unstubAllGlobals();
   });
 
-  async function edit(id, value) {
-    const el = document.getElementById(id);
-    el.value = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+  async function editById(id, value) {
+    edit(document.getElementById(id), value);
     await vi.advanceTimersByTimeAsync(700);
   }
   const refuse = (error) => () => ({ ok: false, status: 400, text: async () => JSON.stringify({ error }) });
@@ -150,19 +148,19 @@ describe('the settings cards on the Predictions tab', () => {
     ['autosel-window-days', '14'],
   ])('%s: a refused save shows in the bar until it is saved', async (id, value) => {
     answer = refuse('refused by the server');
-    await edit(id, value);
+    await editById(id, value);
     expect(bar().hidden).toBe(false);
     expect(bar().textContent).toBe('Settings not saved: refused by the server');
 
     answer = () => ({ ok: true, status: 200, text: async () => '{}' });
-    await edit(id, value);
+    await editById(id, value);
     expect(bar().hidden).toBe(true);
     expect(bar().textContent).toBe('');
   });
 
   it('keeps a refusal on the bar while another form saves', async () => {
     answer = refuse('card refused');
-    await edit('adaptive-min-days', '5');
+    await editById('adaptive-min-days', '5');
     const saved = controller.persistConfig();
     await vi.advanceTimersByTimeAsync(1000);
     await saved;

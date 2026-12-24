@@ -67,25 +67,29 @@ export function escapeHtml(value) {
     .replaceAll("'", '&#039;');
 }
 
+const waiting = new Map(); // the debounced functions that wait for a pause -> what runs each
+
+/** Don't wait for a pause: run what is waiting now, in the order it was asked for. */
+export function runWaiting() {
+  for (const run of waiting.values()) run(); // one that is cancelled by the one before it is skipped
+}
+
 export function debounce(fn, wait = 250) {
   let timer = null;
 
   const debounced = (...args) => {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-    timer = setTimeout(() => {
-      timer = null;
+    debounced.cancel();
+    const run = () => {
+      debounced.cancel();
       fn(...args);
-    }, wait);
+    };
+    waiting.set(debounced, run);
+    timer = setTimeout(run, wait);
   };
 
-  // v8 ignore next — null path of === check is untestable (timer is always set in tests)
   debounced.cancel = () => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    clearTimeout(timer);
+    waiting.delete(debounced);
   };
 
   return debounced;

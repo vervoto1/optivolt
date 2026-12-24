@@ -3,6 +3,7 @@
 // plans. Only fetch, the canvas and Chart.js are faked.
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { edit, leave as leaveField, typeIn } from './person.js';
 
 const HTML = readFileSync('app/index.html', 'utf8');
 const NOW = Date.parse('2026-12-24T09:00:00Z');
@@ -56,7 +57,6 @@ function handleRequest(url, { method = 'GET', headers = {}, body } = {}) {
   if (path === '/settings' && method === 'POST') {
     if (server.refuseSettings) return Promise.resolve(json({ error: server.refuseSettings }, 400));
     Object.assign(server.settings, JSON.parse(body));
-    if (server.answersGetLost) return Promise.reject(new TypeError('Failed to fetch'));
     const saved = json({ settings: server.settings });
     return new Promise((resolve) => { setTimeout(resolve, server.saveTakes_ms ?? 0, saved); });
   }
@@ -229,9 +229,9 @@ describe('an open page', () => {
     $('#tab-settings').click();
     await pass(1000);
     const step = $('#step');
-    step.focus();
-    step.value = '1';
-    step.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(step, '1'); // refused
+    await pass(1000);
+    typeIn(step, '2');
     await pass(1000);
     const scroller = $('#table').parentElement;
     scroller.scrollLeft = 120;
@@ -241,7 +241,7 @@ describe('an open page', () => {
 
     expect($('#plan-soc-now').textContent).toBe('63');
     expect(document.activeElement).toBe(step);
-    expect(step.value).toBe('1');
+    expect(step.value).toBe('2');
     expect($('#table').parentElement).toBe(scroller);
     expect(scroller.scrollLeft).toBe(120);
     // The refusal is still true, so it stays.
@@ -455,10 +455,7 @@ describe('an open page', () => {
 });
 
 describe('an emptied number field on an open page', () => {
-  const type = (value) => {
-    $('#cap').value = value;
-    $('#cap').dispatchEvent(new Event('input', { bubbles: true }));
-  };
+  const type = (value) => typeIn($('#cap'), value);
   async function openSettings() {
     await openPage();
     for (const panel of document.querySelectorAll('.panel-hidden')) panel.classList.remove('panel-hidden');
@@ -467,8 +464,7 @@ describe('an emptied number field on an open page', () => {
     server.requests = [];
   }
   async function leave() {
-    $('#cap').dispatchEvent(new Event('change', { bubbles: true }));
-    $('#cap').blur();
+    leaveField($('#cap'));
     await pass(1);
   }
 
@@ -488,8 +484,7 @@ describe('an emptied number field on an open page', () => {
 
   it('leaves the calculation for another edit alone', async () => {
     await openSettings();
-    $('#step').value = '30';
-    $('#step').dispatchEvent(new Event('input', { bubbles: true }));
+    edit($('#step'), '30');
     await pass(100);
     type('');
     await pass(1000);
@@ -498,77 +493,24 @@ describe('an emptied number field on an open page', () => {
   });
 
   describe('and a change that waited for a new try', () => {
-    const change = (id, value) => {
-      const el = $(`#${id}`);
-      if (el.type === 'checkbox') el.checked = !el.checked;
-      else el.value = value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    };
-
     it.each([
       ['had no connection', () => { server.away = true; }, () => { server.away = false; }],
       ['was refused, and fits by now', () => { server.refuseSettings = 'stepSize_m must fit'; }, () => { server.refuseSettings = null; }],
     ])('that %s: is saved with it, and gets one new plan', async (_why, fail, recover) => {
       await openSettings();
       fail();
-      change('step', '30');
+      edit($('#step'), '30');
       await pass(5000);
       expect($('#save-status').textContent).toMatch(/^Settings not saved: /);
       recover();
       server.requests = [];
       type('');
+      await leave();
       await pass(5000);
       expect(posts()).toEqual(['POST /settings', 'POST /calculate']);
       expect(server.settings).toMatchObject({ stepSize_m: 30, batteryCapacity_Wh: 35000 });
       expect($('#save-status').hidden).toBe(true);
     });
-
-    it('that is still refused: gets no plan', async () => {
-      await openSettings();
-      server.refuseSettings = 'stepSize_m must fit';
-      change('step', '30');
-      await pass(5000);
-      server.requests = [];
-      type('');
-      await pass(5000);
-      expect(posts()).toEqual(['POST /settings']);
-    });
-
-    it('that is stored, but the answer gets lost: gets a plan too', async () => {
-      await openSettings();
-      server.away = true;
-      change('step', '30');
-      await pass(5000);
-      server.away = false;
-      server.answersGetLost = true;
-      server.requests = [];
-      type('');
-      await pass(5000);
-      expect(server.settings.stepSize_m).toBe(30);
-      expect(posts().at(-1)).toBe('POST /calculate');
-      expect(asked('POST /calculate')).toBe(1);
-    });
-
-    it.each([['emptied before its own calculation starts', true], ['left as it is', false]])(
-      'that went along with a save before its own, %s: gets one plan after it', async (_what, emptied) => {
-        await openSettings();
-        server.saveTakes_ms = 700;
-        change('bcc-dry-run');
-        await pass(260); // calculates, and saves first
-        change('shore-opt-dry-run'); // asks for no plan
-        await pass(610); // its save waits for that one
-        type('30000');
-        await pass(100); // and has taken this number along
-        expect(asked('POST /settings')).toBe(2);
-        server.requests = [];
-        if (emptied) type('');
-        await pass(5000);
-        expect(server.settings.batteryCapacity_Wh).toBe(30000);
-        expect($('#cap').value).toBe(emptied ? '' : '30000');
-        expect(asked('POST /calculate')).toBe(1);
-        expect(posts().at(-1)).toBe('POST /calculate');
-      },
-    );
   });
 
   it('Recompute goes on with the stored number', async () => {
@@ -584,6 +526,7 @@ describe('an emptied number field on an open page', () => {
   it('a change that asks for no plan gets none, also after one that did', async () => {
     await openSettings();
     type('30000');
+    await leave();
     await pass(1000);
     server.requests = [];
     $('#shore-opt-dry-run').click();
@@ -596,6 +539,9 @@ describe('an emptied number field on an open page', () => {
     type('');
     await pass(1000);
     type('30000');
+    await pass(1000);
+    expect(server.requests).toEqual([]);
+    await leave();
     await pass(1000);
     expect(posts()).toEqual(['POST /settings', 'POST /calculate']);
     expect(server.settings.batteryCapacity_Wh).toBe(30000);

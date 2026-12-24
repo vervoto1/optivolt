@@ -3,7 +3,8 @@
 // fail, are refused, get lost on the way back or are answered late while the person goes on
 // editing. After every save the stored settings must be those of a simple model: per field, the
 // last change that somebody made and that was saved wins. A number field that was emptied is no
-// change: nothing is stored for it, and it shows what the page last heard that is stored.
+// change: nothing is stored for it, and it shows what the page last heard that is stored. A number that
+// is what the page last heard is no change either.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { snapshotUI } from '../../app/src/state.js';
 import { blockFieldsOfPage, fakeServer, openPage, pageHtml, random } from './settings-pages.js';
@@ -155,6 +156,9 @@ async function run(seed, steps, services) {
     const lost = emptied.filter((field) => page.doubt.has(idOf(field))); // only the server can tell what to put back
     const fault = pick(lost.length > 0 ? ['none', 'read lost', 'lost', 'unheard'] : ['none', 'none', 'none', 'read lost', 'lost', 'unheard', 'late read', 'late']);
     const shows = snapshotUI(page.els);
+    for (const [id, change] of page.changes) {
+      if (change && !change.field.name && !page.doubt.has(id) && equal(change.value, at(page.heard, change.field))) page.changes.delete(id);
+    }
     // One wrong field holds back itself, and nothing else.
     const sent = new Map([...page.changes].filter(([id]) => !(page.refused && id === idOf(REFUSED))));
     const hasBlock = [...page.changes.keys()].some((id) => id.includes('.'));

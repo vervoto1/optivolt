@@ -3,7 +3,7 @@ import { parseQuickSettingSelection, writeQuickSettingSelection } from "./optimi
 import { fmtZonedDDMM, fmtZonedHHMM, withDisplayTimeZone } from "./time-zone.js";
 import { EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM, updateExportTariffUI } from "./export-tariff.js";
 import { EXTENDED_HORIZON_DEFAULTS, updateExtendedHorizonUI } from "./extended-horizon.js";
-import { createShownValues, fillControls } from "./form-save.js";
+import { createShownValues, fillControls, isTypingIn } from "./form-save.js";
 
 // ---------- UI <-> settings snapshot ----------
 /* v8 ignore start — all optional-chaining (?.) branches are untestable when els is always a complete DOM element map */
@@ -219,11 +219,11 @@ const SETTINGS_FIELDS = {
   haToken: (els) => (els.haToken?.value ?? '') || undefined,
 };
 
-/** The form as it is now. A number field that was emptied counts as what is stored (see form-save.js). */
+/** The form as it is now. A number field without a value counts as what is stored (see form-save.js). */
 export function snapshotUI(els) {
   const nextConfig = {};
   const shown = shownValues(els);
-  const valueOf = (field, read) => (shown.isEmptied(field) ? shown.storedValue(field) : read(els));
+  const valueOf = (field, read) => (shown.hasNoValue(field) ? shown.storedValue(field) : read(els));
   for (const [key, spec] of Object.entries(SETTINGS_FIELDS)) {
     const value = typeof spec === "function"
       ? valueOf(key, spec)
@@ -246,11 +246,12 @@ export function shownValues(els) {
   return shownByForm.get(els);
 }
 
-// The controls of `field`, for the rule about emptied numbers. Not those of the CV thresholds: empty
-// means there that there is no such threshold, and half of one waits for its other number.
+// The controls of `field`, for the rule about numbers without a value. Of the CV thresholds only one
+// that is being typed: empty means there that there is no such threshold, and half of one waits for its
+// other number.
 function numberControls(els, field) {
-  if (field === "cvPhase.thresholds") return [];
-  return [...(fieldControls(els).get(field) ?? [])].map((name) => els[name]);
+  const controls = [...(fieldControls(els).get(field) ?? [])].map((name) => els[name]);
+  return field === "cvPhase.thresholds" ? controls.filter(isTypingIn) : controls;
 }
 
 // For each field, the names of the els entries its reader touches.

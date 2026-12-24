@@ -306,8 +306,8 @@ describe('the field with the cursor in it', () => {
   it('keeps what is typed while its neighbours show the changes from elsewhere, and shows its own when left', async () => {
     const page = openPage(server, { doc: document });
     server.elsewhere('batteryChargeControl', { dryRun: true, reduceVoltage: 3.45 });
-    focus(page.els.bccReduce); // changed elsewhere, not touched here
     page.edit('bccStabilization', '31');
+    focus(page.els.bccReduce); // changed elsewhere, not touched here
     await page.save();
     expect(page.els.bccDryRun.checked).toBe(true);
     expect(page.els.bccReduce.value).toBe('3.5');
@@ -322,8 +322,8 @@ describe('the field with the cursor in it', () => {
   it('is filled once when the cursor leaves it, comes back and leaves again at once', async () => {
     const page = openPage(server, { doc: document });
     server.elsewhere('batteryChargeControl', { reduceVoltage: 3.45 });
-    focus(page.els.bccReduce);
     page.edit('bccStabilization', '31');
+    focus(page.els.bccReduce);
     await page.save();
     page.els.bccReduce.blur();
     focus(page.els.bccReduce);
@@ -335,8 +335,8 @@ describe('the field with the cursor in it', () => {
   it('what is typed there afterwards wins over the value that was held back', async () => {
     const page = openPage(server, { doc: document });
     server.elsewhere('batteryChargeControl', { reduceVoltage: 3.45 });
-    focus(page.els.bccReduce);
     page.edit('bccStabilization', '31');
+    focus(page.els.bccReduce);
     await page.save();
     page.edit('bccReduce', '3.48');
     page.els.bccReduce.blur();

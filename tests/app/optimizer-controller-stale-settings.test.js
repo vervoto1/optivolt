@@ -236,10 +236,11 @@ describe('settings saves send only the keys edited in this tab', () => {
     server.settings.minSoc_percent = 20; // changed in another tab
 
     type(els.minsoc, 12);
+    await controller.persistConfig(); // he has left the field
     type(els.minsoc, 10);
     await controller.persistConfig();
 
-    expect(sentPatches(server)).toEqual([{ minSoc_percent: 10 }]);
+    expect(sentPatches(server)).toEqual([{ minSoc_percent: 12 }, { minSoc_percent: 10 }]);
     expect(server.settings.minSoc_percent).toBe(10);
   });
 
@@ -414,7 +415,7 @@ describe('settings saves send only the keys edited in this tab', () => {
       return realSave(patch);
     });
 
-    type(els.pdis, 4000);
+    type(els.pdis, 4100);
     const first = controller.persistConfig();
     await vi.waitFor(() => expect(server.save).toHaveBeenCalledTimes(1));
     type(els.evTargetSoc, 90);
@@ -427,7 +428,7 @@ describe('settings saves send only the keys edited in this tab', () => {
     firstSave.resolve();
     await Promise.all([first, second]);
     expect(finished).toEqual(['first', 'second']);
-    expect(sentPatches(server)).toEqual([{ maxDischargePower_W: 4000 }, { evTargetSoc_percent: 90 }]);
+    expect(sentPatches(server)).toEqual([{ maxDischargePower_W: 4100 }, { evTargetSoc_percent: 90 }]);
   });
 
   it('a debounced save reads the form when it fires', async () => {

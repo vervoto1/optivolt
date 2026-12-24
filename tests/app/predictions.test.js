@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { edit } from './person.js';
 
 // Mock Chart globally - capture configs for callback testing
 const chartInstances = [];
@@ -221,11 +222,12 @@ describe('predictions.js', () => {
       fetchPredictionConfig.mockResolvedValue(structuredClone(storedConfig));
 
       await openTab();
+      edit(document.getElementById('pred-pv-lat'), '50.9');
       document.getElementById('pred-load-forecast').click();
       await vi.runAllTimersAsync();
 
       expect(savePredictionConfig).toHaveBeenCalledTimes(1);
-      expect(savePredictionConfig.mock.calls[0][0].pvConfig).toMatchObject({ latitude: 50.85, longitude: 4.35 });
+      expect(savePredictionConfig.mock.calls[0][0].pvConfig).toMatchObject({ latitude: 50.9, longitude: 4.35 });
       expect(runCombinedForecast).toHaveBeenLastCalledWith({ persist: true });
     });
   });
@@ -663,10 +665,9 @@ describe('predictions.js', () => {
     savePredictionConfig.mockClear();
 
     // Trigger input on a predictions-only form element to invoke saveFormToServer via debounce
-    const lookbackEl = document.getElementById('pred-active-lookback');
-    if (lookbackEl) {
-      lookbackEl.value = '8';
-      lookbackEl.dispatchEvent(new Event('input', { bubbles: true }));
+    const latitudeEl = document.getElementById('pred-pv-lat');
+    if (latitudeEl) {
+      edit(latitudeEl, '52');
       await vi.advanceTimersByTimeAsync(700); // debounce delay is 600ms
       expect(savePredictionConfig).toHaveBeenCalled();
     }
@@ -959,10 +960,9 @@ describe('predictions.js', () => {
     // Make savePredictionConfig reject to trigger catch block (line 135)
     savePredictionConfig.mockRejectedValueOnce(new Error('save failed'));
 
-    const lookbackEl = document.getElementById('pred-active-lookback');
-    if (lookbackEl) {
-      lookbackEl.value = '12';
-      lookbackEl.dispatchEvent(new Event('input', { bubbles: true }));
+    const latitudeEl = document.getElementById('pred-pv-lat');
+    if (latitudeEl) {
+      edit(latitudeEl, '53');
       await vi.advanceTimersByTimeAsync(700);
       expect(console.error).toHaveBeenCalledWith(
         'Failed to save prediction config:',
