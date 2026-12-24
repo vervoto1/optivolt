@@ -205,6 +205,7 @@ describe('thresholds that belong together', () => {
     ['a wrong pair at the top, and one that is right on its own', [['bccRestore', '3.45'], ['bccReduce', '3.62'], ['bccEmergency', '3.61']], { restoreVoltage: 3.45 }, 1],
     ['a wrong pair, and one that needs it', [['bccRestore', '3.55'], ['bccReduce', '3.62'], ['bccEmergency', '3.61']], {}, 2],
     ['five in the wrong order', [['bbcBottomFloor', '3.6'], ['bbcBottomTop', '3.5'], ['bbcTopStart', '3.4'], ['bbcTopCap', '3.3'], ['bbcCriticalHigh', '3.2']], {}, 3],
+    ['levels with a typo as well', [['bccRestore', '3.6'], ['bccReduce', '3.55'], ['bccLevels', '400, 18o']], {}, 2],
   ])('%s: the switch is stored, and the requests end', async (_what, edits, also, messages) => {
     const block = edits[0][0].startsWith('bbc') ? TUNER : LIMITER;
     for (const edited of edits) page.edit(...edited);

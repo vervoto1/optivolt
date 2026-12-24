@@ -17,7 +17,7 @@ const LIMITER = ['3.3', '3.4', '3.45', '3.5', '3.55', '3.6', '3.65', '35', ''];
 const TUNER = ['2.6', '3.3', '3.4', '3.45', '3.5', '3.55', '3.6', ''];
 const EDITS = {
   bccEnabled: [true, false], bccDryRun: [true, false], bccInterval: ['5', '3', '', '20'], bccStabilization: ['0', '-5', '45'],
-  bccRestore: LIMITER, bccReduce: LIMITER, bccEmergency: LIMITER, bccLevels: ['400,180,50,0', '300, 0', ''],
+  bccRestore: LIMITER, bccReduce: LIMITER, bccEmergency: LIMITER, bccLevels: ['400,180,50,0', '300, 0', '400, 18o', ''],
   bbcEnabled: [true, false], bbcDryRun: [true, false], bbcHighCurrent: ['50', '55', '-1'],
   bbcBottomFloor: TUNER, bbcBottomTop: TUNER, bbcTopStart: TUNER, bbcTopCap: TUNER, bbcCriticalHigh: TUNER,
   autoCalcInterval: ['0', '15', '5', ''], cvEnabled: [true, false], cvThreshold2Soc: ['98', '94', ''], cvThreshold2Power: ['600', ''],

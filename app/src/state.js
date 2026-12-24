@@ -819,16 +819,13 @@ function num(val) {
 }
 
 // Parse a CSV/space-separated current-levels string ("400, 180, 50, 0") into a
-// number array. Falls back to the default ladder when nothing valid is given so
-// the server never receives an empty (rejected) array.
+// number array. A part that is no level stays in it as it was typed: saveConfig
+// refuses it by name, where leaving it out would store the list without it.
 function parseLevels(val) {
-  const parsed = String(val ?? "")
+  return String(val ?? "")
     .split(/[\s,]+/)
-    .map(s => s.trim())
     .filter(s => s.length > 0)
-    .map(Number)
-    .filter(n => Number.isFinite(n) && n >= 0);
-  return parsed.length > 0 ? parsed : [400, 180, 50, 0];
+    .map(s => (Number(s) >= 0 && Number(s) < Infinity ? Number(s) : s));
 }
 
 function formatLevels(levels) {

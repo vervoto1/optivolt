@@ -32,6 +32,13 @@ function refuseBalanceOrder({ batteryBalanceControl: block }, changed) {
   }
 }
 
+// The form keeps what it can't read as text (see parseLevels in state.js).
+function refuseUnreadableLevel({ batteryChargeControl: block }) {
+  const part = block?.currentLevels?.find((level) => typeof level === "string");
+  if (part === undefined) return;
+  throw Object.assign(new Error(`batteryChargeControl.currentLevels: "${part}" is not a number of 0 or higher`), { status: 400 });
+}
+
 /**
  * Save `config`, settings keys with their value on this page. Resolves to the
  * server's reply, `{ message, settings }`, where `settings` is the stored
@@ -54,6 +61,7 @@ export async function saveConfig(config, changed) {
   try {
     const complete = putChanges(stored, config, changed);
     refuseBalanceOrder(complete, changed);
+    refuseUnreadableLevel(complete);
     return await saveStoredSettings(complete);
   } catch (error) {
     throw Object.assign(error, { stored });

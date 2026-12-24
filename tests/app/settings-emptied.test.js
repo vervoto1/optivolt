@@ -31,6 +31,7 @@ let server;
 let page;
 const afterFocusMoved = () => new Promise((resolve) => setTimeout(resolve, 0));
 const methods = () => server.requests.filter(({ path }) => path === '/settings').map(({ method }) => method);
+const answer = (status, body) => ({ ok: status < 400, status, headers: new Headers(), text: async () => JSON.stringify(body) });
 
 /** The page with a cursor. */
 function open(settings, services) {
@@ -350,5 +351,39 @@ describe('an emptied field and the rest of the page', () => {
       expect(renderTable.mock.lastCall[0].cfg).toEqual({ stepSize_m: 30, batteryCapacity_Wh: 35000 });
       expect(drawSocChart.mock.lastCall[3]).toMatchObject({ targetSoc_percent: 81 });
     }
+  });
+});
+
+describe('the current levels', () => {
+  const stored = () => server.settings.batteryChargeControl;
+
+  it.each([
+    ['400, 18o, 50', '18o'], ['400, -, 50', '-'], ['400, -50', '-50'], ['400, 180A, 50', '180A'], ['x', 'x'], ['400;180', '400;180'], ['400, Infinity', 'Infinity'],
+  ])('"%s" is refused by name, and the rest of the group is saved', async (typed, part) => {
+    page.edit('bccLevels', typed);
+    page.edit('bccEnabled', false);
+    page.edit('bccStabilization', '45');
+    await page.save();
+    expect(stored()).toEqual({ ...HOUSE.batteryChargeControl, enabled: false, stabilizationSeconds: 45 });
+    expect(page.els.bccLevels.value).toBe(typed);
+    expect(page.bar()).toBe(`Settings not saved: batteryChargeControl.currentLevels: "${part}" is not a number of 0 or higher. `
+      + 'The stored 300, 100, 0 stays in force, your other changes in this group are saved');
+    page.edit('bccLevels', '400, 180, 50');
+    await page.save();
+    expect(stored().currentLevels).toEqual([400, 180, 50, 0]);
+    expect(page.bar()).toBe('');
+  });
+
+  it.each([['400 180,50,0', [400, 180, 50, 0]], ['0', [0]], ['50, 400', [400, 50, 0]], ['99.6', [100, 0]]])('"%s" is read as before', async (typed, levels) => {
+    page.edit('bccLevels', typed);
+    await page.save();
+    expect(stored().currentLevels).toEqual(levels);
+  });
+
+  it('an answer that names no group is about none', async () => {
+    server.on = ({ method }) => (method === 'POST' ? answer(400, { error: 'no' }) : undefined);
+    page.edit('bccLevels', '200, 0');
+    await page.save();
+    expect(page.bar()).toBe('Settings not saved: no');
   });
 });
