@@ -11,11 +11,13 @@
 
 - **A page that was open before no longer undoes a setting that was changed elsewhere.** Many settings are saved in groups, such as the charge limiter, automatic planning or the multi-day horizon. When you changed one of them on your phone, and then another one of the same group on a tablet that was open since before, the tablet sent the whole group with its old values. The first change was gone. In the worst case the charge limiter went from dry run back to live.
   - **A save now changes only what you changed on that page.** Just before it, the page reads what is stored, and puts your change into that. This holds for every group on the Settings tab, for adaptive learning, for the automatic strategy selection and for the prediction settings.
-  - A field that you set back to what it was is no change. A list, such as the current levels, counts as one field.
+  - A field that you set back to what it was is no change, unless the page could not show the stored value. A list, such as the current levels, counts as one field.
   - After the save, the page also shows what was changed elsewhere in that group. The field you are typing in follows when you leave it.
-  - If the stored settings can't be read, nothing is saved and the red bar says so. Your change is still there and goes with the next save.
+  - If the stored settings can't be read, nothing is saved and the page says so: in the red bar, or for the prediction settings in the line below **Run Comparison**. Your change is still there and goes with the next save.
 - **Run Comparison no longer brings back an old prediction strategy** that the automatic selection had replaced while the page was open. **Use** and **Apply suggestion** always store the strategy you chose.
 - **A balancing threshold in the wrong order is refused with a message,** as for the charge limiter. Until now the server silently raised the other threshold, which nobody had touched.
+- **A refused number no longer holds back the rest of its group** for the balancing thresholds and the charge limiter. Your other changes are saved, also the switch that turns the function off. If you changed two thresholds that are in the wrong order, the page can't tell which one is wrong: then nothing of that group is saved until you correct one.
+- **A CV threshold that is not stored shows empty fields.** Until now the page showed 97 % and 2600 W, as if they were stored.
 
 **Car**
 
