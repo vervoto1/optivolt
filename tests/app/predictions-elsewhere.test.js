@@ -266,6 +266,19 @@ describe('the prediction settings', () => {
     expect(server.prediction.pvConfig).toEqual({ ...STORED.pvConfig, latitude: 52.5, longitude: 5.5, historyDays: 30 });
   });
 
+  it('a field set back after a read that failed is no change: nothing was sent', async () => {
+    await open();
+    server.on = ({ method }) => (method === 'GET' ? 'lost' : undefined);
+    type('pred-pv-lat', '52.5');
+    await saved();
+    server.on = () => undefined;
+    elsewhere('pvConfig.latitude', 48);
+    type('pred-pv-lat', '51');
+    type('pred-pv-history', '30');
+    await saved();
+    expect(server.prediction.pvConfig).toEqual({ ...STORED.pvConfig, latitude: 48, historyDays: 30 });
+  });
+
   it('choosing the sensor that the form falls back to stores it, when the stored one is not in the list', async () => {
     const sensors = [...STORED.sensors, { id: 'sensor.solar', name: 'Solar Generation' }];
     const pvConfig = { ...STORED.pvConfig, pvSensor: 'Gone' };

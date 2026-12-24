@@ -233,6 +233,21 @@ describe('a save that goes wrong', () => {
     expect(page.bar()).toBe(`Settings not saved: ${message}`);
     expect(server.settings).toEqual(before);
   });
+
+  it.each([
+    ['bbcBottomTop', 'bottomTop', 'topStart'],
+    ['bbcTopStart', 'topStart', 'bottomTop'],
+    ['bbcTopCap', 'topCap', 'topStart'],
+    ['bbcCriticalHigh', 'criticalHighVoltage', 'topStart'],
+  ])('%s: a balancing threshold may be equal to its neighbour', async (control, name, neighbour) => {
+    const page = openPage(server);
+    const value = server.settings.batteryBalanceControl[neighbour];
+    const expected = { ...server.settings.batteryBalanceControl, [name]: value };
+    page.edit(control, String(value));
+    await page.save();
+    expect(server.settings.batteryBalanceControl).toEqual(expected);
+    expect(page.bar()).toBe('');
+  });
 });
 
 describe('edits while a save is running', () => {
