@@ -179,8 +179,7 @@ export function createFormSave({ controls, read, fill, send, edited = () => true
     refill(all, stored);
   }
 
-  async function saveNow(prepare) {
-    const ready = prepare && await prepare();
+  async function saveNow(ready) {
     const form = read();
     const changed = shown.changed(form).filter(edited);
     refill(all.filter(shown.isEmptied));
@@ -212,7 +211,8 @@ export function createFormSave({ controls, read, fill, send, edited = () => true
      * is its turn; what it resolves to is handed to `send`.
      */
     save(prepare) {
-      const run = running ? running.then(() => saveNow(prepare)) : saveNow(prepare);
+      const start = () => (prepare ? prepare().then(saveNow) : saveNow());
+      const run = running ? running.then(start) : start();
       const done = run.catch(() => {}).then(() => { if (running === done) running = null; });
       running = done;
       return run;
