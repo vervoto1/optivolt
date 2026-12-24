@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.97 - 2026-12-24
+
+**After the update**
+
+- **Reload every open OptiVolt page once,** also on a wall panel. A page that was opened before the update still runs the old code, and still stores a number for a field you empty.
+- **Nothing to set.**
+
+**Page**
+
+- **An emptied number field no longer stores a number.** Edits are saved by themselves, and an empty field was read as 0 or as a fixed default. If you emptied a field and thought for a moment before typing the new number, the wrong one was stored, and a plan could be made with it: a battery of 1 Wh, a charge power of 0 W, a minimum SoC of 0 %. Emptying the current levels of the charge limiter stored the default levels.
+  - An empty number field, or an empty list of current levels, is no change now. Nothing is saved or calculated for it, and the stored number comes back when you leave the field. This holds on every tab, also for the pinned copies in the quick settings. Recompute, the charts and Calibrate go on with the stored number.
+  - If you want 0, type 0. All other numbers are read, limited and refused as before.
+  - Emptying a field also takes back a number that was refused: the message goes away.
+  - Fields where empty means something keep that meaning, such as a "ready by" time, an entity or a notify service. The four CV threshold fields work as before too: empty one of the two numbers, and that threshold is removed.
+  - A number that you delete slowly, digit by digit, is still saved on the way, as before: 35000 becomes 3500, 350, and so on. Select the whole number and type over it.
+- **A typo in the current levels is refused, with the part that can't be read.** `400, 18o, 50` was stored as 400 and 50 A, so a level disappeared without a message. Your other changes in that group are saved.
+- **The red bar says what is in force when a number is refused and the rest is saved.** If you typed a wrong threshold and switched the charge limiter from dry run to live in one go, it went live with the old threshold, and the bar named only the wrong number. It now adds, for example: "The stored 3.5 V stays in force, your other changes in this group are saved". The same goes for the balancing tuner.
+- **Two thresholds in the wrong order no longer hold back the off switch.** When you changed two thresholds of the charge limiter or the balancing tuner and they don't fit together, neither is saved, and all other changes of that group are. Until now the page showed "off" while the function went on. Both numbers stay on the page and go with the next save.
+
 ## 0.7.96 - 2026-12-24
 
 **After the update**
