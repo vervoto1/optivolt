@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock global fetch before importing the module under test
 const mockFetch = vi.fn();
@@ -402,5 +402,139 @@ describe('fetchExtendedForecastIrradiance', () => {
     routeFetch({ icon_d2: 500, icon_seamless: seamlessHourly });
     await expect(fetchExtendedForecastIrradiance(51.05, 3.71, 60, 5))
       .rejects.toThrow('Open-Meteo Forecast API returned status 500');
+  });
+});
+
+describe('retryExtension — ICON seamless after a failed first request', () => {
+  const hourly = (hours, value) => ({
+    hourly: {
+      time: Array.from({ length: hours }, (_, i) => new Date(Date.parse('2026-12-24T00:00Z') + i * 3600_000).toISOString().slice(0, 16)),
+      shortwave_radiation: Array.from({ length: hours }, () => value),
+    },
+  });
+  let latitude = 40; // another place for every test: the last good answer is kept between forecasts
+  let answers;       // what ICON seamless answers, one per request; the last one is repeated
+  let requests;      // [ms since the start, model]
+  let startMs;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.resetAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // AbortSignal.timeout runs on a clock that the fake timers don't reach.
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('aborted due to timeout', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    latitude += 1;
+    requests = [];
+    startMs = Date.now();
+    mockFetch.mockImplementation(async (url, { signal }) => {
+      const model = /models=([a-z0-9_]+)/.exec(url)[1];
+      requests.push([Date.now() - startMs, model]);
+      if (model === 'icon_d2') return makeOkResponse(hourly(48, 100));
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      if (answer === 'hangs') return new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); });
+      if (answer === 'half') return { ok: true, status: 200, json: async () => JSON.parse('{"hourly":{"time":["2026-12-') };
+      return typeof answer === 'number' ? makeErrorResponse(answer) : makeOkResponse(answer);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  /** One forecast, the way pv-prediction-service.ts asks for it. */
+  const forecast = async (...seamless) => {
+    answers = seamless;
+    requests = [];
+    startMs = Date.now();
+    const first = await settled(fetchExtendedForecastIrradiance(latitude, 3.71, 60, 7));
+    return first.retryExtension ? settled(first.retryExtension()) : first;
+  };
+  const settled = async (promise) => {
+    let done = false;
+    promise.finally(() => { done = true; });
+    for (let i = 0; !done && i < 1000; i++) await vi.advanceTimersByTimeAsync(i === 0 ? 0 : 50);
+    return promise;
+  };
+  const seamlessAt = () => requests.filter(([, model]) => model === 'icon_seamless').map(([ms]) => ms);
+  const hours = (result) => result.records.length;
+
+  it('sends nothing more by itself, and nothing to retry after a good answer', async () => {
+    answers = [503];
+    const first = await fetchExtendedForecastIrradiance(latitude, 3.71, 60, 7);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(seamlessAt()).toEqual([0]);
+    expect(first.extensionError).toContain('503');
+    answers = [hourly(168, 7)];
+    expect((await fetchExtendedForecastIrradiance(latitude, 3.71, 60, 7)).retryExtension).toBeUndefined();
+  });
+
+  it.each([
+    ['503 once', [503], [0, 1000]],
+    ['503 twice', [503, 503], [0, 1000, 3000]],
+    ['half an answer', ['half'], [0, 1000]],
+  ])('%s: the forecast is complete after all', async (_what, failures, at) => {
+    const result = await forecast(...failures, hourly(168, 7));
+    expect(seamlessAt()).toEqual(at);
+    expect(requests.filter(([, model]) => model === 'icon_d2').length).toBe(1);
+    expect(hours(result)).toBe(168);
+    expect(result.extensionError).toBeUndefined();
+  });
+
+  it('503 every time: after the third request ICON D2 is used alone when there is no earlier answer', async () => {
+    const result = await forecast(503);
+    expect(seamlessAt()).toEqual([0, 1000, 3000]);
+    expect(hours(result)).toBe(48);
+    expect(result).toMatchObject({ extensionError: 'Open-Meteo Forecast API returned status 503' });
+    expect(result.extensionReceivedMs).toBeUndefined();
+  });
+
+  it.each([
+    ['the first request hangs', ['hangs'], [0]],
+    ['every repeat hangs', [503, 'hangs'], [0, 1000]],
+    ['the last one hangs', [503, 503, 'hangs'], [0, 1000, 3000]],
+  ])('all together takes no longer than one request that hangs: %s', async (_what, seamless, at) => {
+    const result = await forecast(...seamless);
+    expect(seamlessAt()).toEqual(at);
+    expect(Date.now() - startMs).toBeGreaterThanOrEqual(15_000);
+    expect(Date.now() - startMs).toBeLessThanOrEqual(15_100);
+    expect(result.extensionError).toContain('timed out');
+  });
+
+  it('the last good answer takes its place, behind the new ICON D2 values, for six hours', async () => {
+    await forecast(hourly(168, 7));
+    const receivedMs = Date.now();
+    await vi.advanceTimersByTimeAsync(5.9 * 3600_000);
+    const result = await forecast(503);
+    expect(result.records.map((r) => r.ghi_W_per_m2)).toEqual([...Array(48).fill(100), ...Array(120).fill(7)]);
+    expect(result.extensionError).toContain('503');
+    expect(result.extensionReceivedMs).toBeGreaterThan(receivedMs - 100);
+    expect(result.extensionReceivedMs).toBeLessThanOrEqual(receivedMs);
+    await vi.advanceTimersByTimeAsync(0.1 * 3600_000);
+    expect(hours(await forecast(503))).toBe(48);
+  });
+
+  it('it covers what it covers, and a newer good answer replaces it', async () => {
+    await forecast(hourly(168, 7));
+    await forecast(503, hourly(100, 8));
+    const result = await forecast('hangs');
+    expect(hours(result)).toBe(100);
+    expect(result.records.at(-1).ghi_W_per_m2).toBe(8);
+  });
+
+  it('not the answer for another place or another resolution', async () => {
+    await forecast(hourly(168, 7));
+    latitude += 0.01;
+    expect(hours(await forecast(503))).toBe(48);
+    latitude -= 0.01;
+    mockFetch.mockImplementation(async (url) => (url.includes('icon_d2')
+      ? makeOkResponse({ minutely_15: { time: ['2026-12-24T00:00'], shortwave_radiation: [100] } })
+      : makeErrorResponse(503)));
+    const quarters = await fetchExtendedForecastIrradiance(latitude, 3.71, 15, 7);
+    expect(hours(await settled(quarters.retryExtension()))).toBe(1);
   });
 });

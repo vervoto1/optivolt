@@ -20,6 +20,8 @@ import { resolveEvMode } from './ev-mode.ts';
  *    uncertain plug). The charger holds its last physical state.
  *  - a charge of ours that stops by itself is started again once per planned block; when
  *    that does not help, the owner is told (see checkOwnCharge)
+ *  - a car that refuses the first start of a block is tried for as long as the plan wants
+ *    it; after REFUSED_TRIES the owner is told (see refusedStarts)
  *  - clean startup: tick 1 seeds lastCommand from the observed state and writes
  *    nothing (no blip); tick 2+ apply normal idempotent writes.
  *  - single owner: contention is detected (observed diverges from commanded) and
@@ -78,6 +80,13 @@ const CHANGE_SHOWN_MS = 12 * 60_000;
 const STOPPED_AFTER_MS = 4.5 * 60_000;
 /** The tries take seven minutes. With the wait after the last one Home Assistant has looked at the car once more. */
 const NEW_START_TRIES = 4;
+/**
+ * So many starts in a row came to nothing: the car refuses. A car that fell asleep after Home Assistant's
+ * last look refuses every start until the next look, up to ten minutes later. The fifth try, 12 minutes after
+ * the first, is the first one that surely comes after that look. It can fail once more, because the car is
+ * slow to wake, and it then has until the sixth to show after all.
+ */
+const REFUSED_TRIES = 6;
 
 /** Our last command, while its outcome is unknown: the call timed out or failed. */
 interface OpenCommand {
@@ -102,6 +111,11 @@ let seedUnsureUntilMs = 0;
 const newBlock = () => ({ offSinceMs: null as number | null, isStoppedByHand: false, newStart: null as NewStart | null });
 let block = newBlock();
 let lastNewStart: NewStart | null = null;
+/**
+ * The starts in a row that came to nothing, new starts aside. Only a car that charges, is unplugged or is full
+ * ends the row, not the end of a planned block: a block in short pieces would begin to count again each time.
+ */
+let refusedStarts: { sinceMs: number; tries: number; canShowUntilMs: number } | null = null;
 let contentionCount = 0;
 let errorCount = 0;
 let lastReplanAtMs = 0;
@@ -124,6 +138,7 @@ export function resetEvActuatorState(): void {
   openCommand = null;
   block = newBlock();
   lastNewStart = null;
+  refusedStarts = null;
   contentionCount = 0;
   errorCount = 0;
   lastReplanAtMs = 0;
@@ -176,11 +191,21 @@ function provenFrom(value: boolean | number, shownOn: boolean | null, nowMs: num
   return value && nowMs >= seedUnsureUntilMs ? Infinity : nowMs + CHANGE_SHOWN_MS;
 }
 
+function countRefusedStart(isTimeout: boolean, nowMs: number): void {
+  refusedStarts ??= { sinceMs: nowMs, tries: 0, canShowUntilMs: 0 };
+  refusedStarts.tries++;
+  // Without an answer it is no refusal for as long as it can still show. Later tries don't move that time:
+  // a Home Assistant that never answers would keep the message away.
+  if (isTimeout && refusedStarts.tries <= REFUSED_TRIES) refusedStarts.canShowUntilMs = nowMs + CHANGE_SHOWN_MS;
+}
+
 /** Send on, off or the charge current. `shownOn` is what the switch showed just before. Throws when the call fails. */
 async function sendCommand(settings: Settings, value: boolean | number, shownOn: boolean | null, nowMs: number): Promise<void> {
   const call = typeof value === 'number'
     ? { domain: 'number', service: 'set_value', target: { entity_id: settings.evChargerCurrentEntity }, data: { value } }
     : { domain: 'switch', service: value ? 'turn_on' : 'turn_off', target: { entity_id: settings.evChargerSwitchEntity } };
+  // The new start of a charge of ours has a message of its own.
+  const isFirstStart = value === true && !lastCommand?.on;
   isSending = true;
   try {
     await callHaService({ haUrl: settings.haUrl, haToken: settings.haToken, ...call, timeoutMs: COMMAND_TIMEOUT_MS });
@@ -191,6 +216,7 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
       value, error: msg(err), sent, sentAtMs: nowMs, nextSendAtMs: nowMs + repeatAfterMs(sent),
       provenFromMs: before?.provenFromMs ?? provenFrom(value, shownOn, nowMs),
     };
+    if (isFirstStart) countRefusedStart((err as Error).name === 'TimeoutError', nowMs);
     console.warn(`[ev-actuator] ${commandName(value)} failed (${sent}x), outcome unknown: ${msg(err)}`);
     throw err;
   } finally {
@@ -286,6 +312,25 @@ function stoppedMessage({ stoppedAtMs, sentAtMs, tries, outcome }: NewStart, dec
       'If that does not help, check the plug, the wall charger and the charge limit in the car.',
     ].join(' '),
   };
+}
+
+function refusedMessage({ sinceMs, tries }: NonNullable<typeof refusedStarts>, decision: EvDecision): OwnerMessage {
+  return {
+    title: 'OptiVolt: the car does not start charging',
+    message: [
+      `OptiVolt has tried to start the car since ${at(sinceMs)}, ${tries} times so far, but it does not charge.`,
+      `It is at ${decision.liveSoc_percent} % and should get to ${decision.targetSoc_percent} %.`,
+      'OptiVolt goes on trying every 5 minutes for as long as the plan wants to charge.',
+      "Check the plug, the wall charger and the charge limit in the car, or start the charge in the car's app.",
+    ].join(' '),
+  };
+}
+
+/** What there is to tell the owner about the car, if anything. */
+function trouble(decision: EvDecision, ownCharge: ReturnType<typeof checkOwnCharge>, nowMs: number): OwnerMessage | null {
+  if (ownCharge === 'failed') return stoppedMessage(block.newStart!, decision);
+  if (!refusedStarts || refusedStarts.tries < REFUSED_TRIES || nowMs < refusedStarts.canShowUntilMs) return null;
+  return decision.is_charging && isBelowTarget(decision, 2) ? refusedMessage(refusedStarts, decision) : null;
 }
 
 function clampAmps(settings: Settings, amps: number): number {
@@ -447,7 +492,8 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   const ownCharge = checkOwnCharge(decision, shownOn, isByHand, offSinceMs, nowMs);
   const isOver = shownOn === true || decision.plugConnected === false
     || (decision.liveSoc_percent != null && !isBelowTarget(decision, 2));
-  void updateEvAlarm(settings, isOver ? 'over' : ownCharge === 'failed' ? stoppedMessage(block.newStart!, decision) : null);
+  if (isOver) refusedStarts = null;
+  void updateEvAlarm(settings, isOver ? 'over' : trouble(decision, ownCharge, nowMs));
 
   // Single-owner contention: observed diverges from what we last commanded.
   if (observedOn !== lastCommand.on) {

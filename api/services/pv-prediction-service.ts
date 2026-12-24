@@ -26,6 +26,7 @@ import {
 } from '../../lib/predict-pv.ts';
 /* v8 ignore stop */
 import type { IrradianceRecord, PvProductionRecord, PvForecastPoint } from '../../lib/predict-pv.ts';
+import type { ExtendedForecastIrradiance } from './open-meteo-client.ts';
 import type { PredictionRunConfig, PvMode, PvModel } from '../types.ts';
 import {
   buildForecastSeries,
@@ -61,32 +62,39 @@ export function extendedForecastDays(nowMs: number, windowEndMs: number): number
   return Math.min(OPEN_METEO_MAX_FORECAST_DAYS, Math.ceil((windowEndMs - todayStartUtc) / DAY_MS) + 1);
 }
 
+type WindowIrradiance = Pick<ExtendedForecastIrradiance, 'records'> & Partial<ExtendedForecastIrradiance>;
+
 /**
  * Forecast irradiance for the planning window. With the window not extended
  * this is exactly today's ICON D2 request; extended, ICON seamless continues
- * after ICON D2's last value, through `windowEndMs`. `coveredStarts` lists
- * the interval starts that carry a real radiation value (null only when not
- * extended: no cut applies).
+ * after ICON D2's last value, through `windowEndMs`.
  */
 async function fetchWindowIrradiance(
   latitude: number,
   longitude: number,
   resolution: 15 | 60,
   window: { extended: boolean; nowMs: number; endMs: number },
-): Promise<{ records: IrradianceRecord[]; coveredStarts: Set<number> | null }> {
-  if (!window.extended) {
-    return { records: await fetchForecastIrradiance(latitude, longitude, undefined, resolution), coveredStarts: null };
+): Promise<WindowIrradiance> {
+  if (!window.extended) return { records: await fetchForecastIrradiance(latitude, longitude, undefined, resolution) };
+  return fetchExtendedForecastIrradiance(latitude, longitude, resolution, extendedForecastDays(window.nowMs, window.endMs));
+}
+
+/**
+ * Try ICON seamless again when it failed. `coveredStarts` lists the interval
+ * starts that carry a real radiation value (null only when not extended: no
+ * cut applies).
+ */
+async function completeWindowIrradiance(first: WindowIrradiance): Promise<{ records: IrradianceRecord[]; coveredStarts: Set<number> | null }> {
+  const { records, nullTimes, extensionError, extensionReceivedMs } = first.retryExtension ? await first.retryExtension() : first;
+  if (extensionError) {
+    const instead = extensionReceivedMs === undefined
+      ? 'PV forecast limited to ICON D2'
+      : `using its answer of ${Math.round((Date.now() - extensionReceivedMs) / 60_000)} min ago`;
+    console.warn(`[predict] ICON seamless irradiance unavailable, ${instead}: ${extensionError}`);
   }
-  const forecastDays = extendedForecastDays(window.nowMs, window.endMs);
-  const spliced = await fetchExtendedForecastIrradiance(latitude, longitude, resolution, forecastDays);
-  if (spliced.extensionError) {
-    console.warn(`[predict] ICON seamless irradiance unavailable, PV forecast limited to ICON D2: ${spliced.extensionError}`);
-  }
-  const nulls = new Set(spliced.nullTimes);
-  return {
-    records: spliced.records,
-    coveredStarts: new Set(spliced.records.map(rec => rec.time).filter(t => !nulls.has(t))),
-  };
+  if (!nullTimes) return { records, coveredStarts: null };
+  const nulls = new Set(nullTimes);
+  return { records, coveredStarts: new Set(records.map(rec => rec.time).filter(t => !nulls.has(t))) };
 }
 
 /**
@@ -126,7 +134,7 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
   const endDate = endTime.toISOString().slice(0, 10);
 
   // 2. Fetch HA history, archive irradiance, and forecast irradiance in parallel
-  const [rawData, archiveIrradiance, windowIrradiance] = await Promise.all([
+  const [rawData, archiveIrradiance, firstIrradiance] = await Promise.all([
     fetchHaStats({
       haUrl,
       haToken,
@@ -141,7 +149,6 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
       endMs: Date.parse(window.endIso),
     }),
   ]);
-  const forecastIrradiance = windowIrradiance.records;
 
   let data = postprocess(rawData, sensors, derived);
   if (is15MinMode) {
@@ -176,6 +183,10 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
   }
 
   const maxRatio = calculateMaxRatioPerHour(archiveIrradiance, latitude, longitude);
+
+  // 3. Everything else is in and nothing makes the caller start again from here on:
+  // only now may ICON seamless be tried again.
+  const { records: forecastIrradiance, coveredStarts: covered } = await completeWindowIrradiance(firstIrradiance);
 
   // 4. Generate the existing clear-sky ratio forecast first. The robust
   // linear model uses it as a per-bucket fallback when data is sparse.
@@ -225,7 +236,6 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
   }));
   let forecast = buildForecastSeries(mappedFuturePoints, startIso, endIso, forecastResolution);
   let truncation: { truncatedAt: string; truncationReason: string } | null = null;
-  const covered = windowIrradiance.coveredStarts;
   if (covered) {
     // Past the old window end a slot without irradiance ends the series
     // rather than reading as 0 W (see truncateAtFirstGap).

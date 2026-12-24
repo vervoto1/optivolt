@@ -22,6 +22,12 @@ import type { TemperatureRecord } from '../../lib/load-predictor-temperature.ts'
 import { fetchWithTimeout } from '../../lib/fetch-utils.ts';
 
 const OPEN_METEO_TIMEOUT_MS = 15_000;
+/** At every whole quarter of an hour Open-Meteo is busy (503) for a few seconds. */
+const EXTENSION_RETRY_WAITS_MS = [1_000, 2_000];
+const LAST_EXTENSION_MAX_AGE_MS = 6 * 3600_000;
+
+/** The last good ICON seamless answer, for when the next one doesn't come. */
+let lastExtension: { site: string; receivedMs: number; irradiance: SplicedIrradiance } | null = null;
 
 /**
  * Fetch historical irradiance data from the Open-Meteo Archive API.
@@ -85,8 +91,12 @@ async function fetchForecastWithNulls(
 }
 
 export interface ExtendedForecastIrradiance extends SplicedIrradiance {
-  /** Set when the ICON seamless request failed and only ICON D2 was used. */
+  /** Set when the ICON seamless request failed. */
   extensionError?: string;
+  /** Set when an earlier ICON seamless answer takes its place: when that came in. Without it only ICON D2 was used. */
+  extensionReceivedMs?: number;
+  /** Set when the first ICON seamless request failed, see fetchExtendedForecastIrradiance(). Never rejects. */
+  retryExtension?: () => Promise<ExtendedForecastIrradiance>;
 }
 
 /**
@@ -96,6 +106,13 @@ export interface ExtendedForecastIrradiance extends SplicedIrradiance {
  * request keeps the ICON D2 records alone and reports `extensionError`; a
  * failed ICON D2 request throws, as it does today. `nullTimes` lists the
  * interval starts left without a radiation value.
+ *
+ * After a failed ICON seamless request `retryExtension` tries that one again.
+ * It is for the caller to call once everything else it needs has come in: as
+ * long as the whole forecast can still be started again, a repeat in here would
+ * multiply with that. All tries together take no longer than `timeoutMs`,
+ * counted from the first one. When they fail too, the last good answer for this
+ * site takes its place.
  */
 export async function fetchExtendedForecastIrradiance(
   lat: number,
@@ -104,16 +121,45 @@ export async function fetchExtendedForecastIrradiance(
   forecastDays: number,
   timeoutMs = OPEN_METEO_TIMEOUT_MS,
 ): Promise<ExtendedForecastIrradiance> {
+  const deadlineMs = Date.now() + timeoutMs;
+  const site = `${lat},${lon},${resolution}`;
+  const fetchExtension = async (leftMs: number): Promise<SplicedIrradiance> => {
+    const irradiance = await fetchForecastWithNulls(lat, lon, EXTENDED_FORECAST_MODEL, forecastDays, resolution, leftMs);
+    lastExtension = { site, receivedMs: Date.now(), irradiance };
+    return irradiance;
+  };
+
   const [primary, secondary] = await Promise.allSettled([
     fetchForecastWithNulls(lat, lon, undefined, 2, resolution, timeoutMs),
-    fetchForecastWithNulls(lat, lon, EXTENDED_FORECAST_MODEL, forecastDays, resolution, timeoutMs),
+    fetchExtension(timeoutMs),
   ]);
   if (primary.status === 'rejected') throw primary.reason;
-  if (secondary.status === 'rejected') {
-    const extensionError = secondary.reason instanceof Error ? secondary.reason.message : String(secondary.reason);
+  if (secondary.status === 'fulfilled') return spliceIrradiance(primary.value, secondary.value);
+
+  let extensionError = errorText(secondary.reason);
+  const retryExtension = async (): Promise<ExtendedForecastIrradiance> => {
+    for (const waitMs of EXTENSION_RETRY_WAITS_MS) {
+      const leftMs = deadlineMs - Date.now() - waitMs;
+      if (leftMs <= 0) break;
+      console.warn(`[predict] ICON seamless irradiance failed: ${extensionError}. Retrying in ${waitMs}ms…`);
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      try {
+        return spliceIrradiance(primary.value, await fetchExtension(leftMs));
+      } catch (err) {
+        extensionError = errorText(err);
+      }
+    }
+    if (lastExtension?.site === site && Date.now() - lastExtension.receivedMs <= LAST_EXTENSION_MAX_AGE_MS) {
+      const { irradiance, receivedMs } = lastExtension;
+      return { ...spliceIrradiance(primary.value, irradiance), extensionError, extensionReceivedMs: receivedMs };
+    }
     return { ...primary.value, extensionError };
-  }
-  return spliceIrradiance(primary.value, secondary.value);
+  };
+  return { ...primary.value, extensionError, retryExtension };
+}
+
+function errorText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
 }
 
 /**

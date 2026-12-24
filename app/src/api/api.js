@@ -23,7 +23,22 @@ export function requestRemoteSolve(body = {}) {
 
 // The server's cached last plan (kept fresh by auto-calculate) — no solve is
 // triggered. 404s (throws) when no plan has been computed since server start.
-export const fetchLastPlan = () => getJson("/calculate/last");
+// `onEtag` gets the ETag of the answer. With `etag`, that of the plan the page
+// has, the server answers an empty 304 (throws) while there is no other plan.
+// Also syncs the server clock, by which the age of the plan is told.
+export const fetchLastPlan = ({ etag, onEtag, signal } = {}) => getJson("/calculate/last", {
+  signal,
+  // Next to If-None-Match a browser adds "Cache-Control: no-cache" by itself,
+  // unless there is one, and the server then always sends the whole plan.
+  headers: etag ? { "If-None-Match": etag, "Cache-Control": "max-age=0" } : undefined,
+  onResponse: ({ headers }) => {
+    syncServerClock(headers.get("Date"));
+    onEtag?.(headers.get("ETag"));
+  },
+});
+
+// How planning is doing: `lastPlanAtMs` is when a plan last reached the inverter.
+export const fetchPlanStatus = ({ signal } = {}) => getJson("/status", { signal });
 
 // Also syncs the server clock from the response's Date header.
 export const fetchServerTimeZone = () =>

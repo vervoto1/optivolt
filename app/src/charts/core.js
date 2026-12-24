@@ -391,18 +391,59 @@ if (typeof document !== "undefined") {
   window.addEventListener("scroll", () => dismissChartHighlights(null), { passive: true, capture: true });
 }
 
+// Take the tooltip of a chart down (its element outlives the chart) and return
+// the moment it was open at (epoch ms), undefined if it was not.
+function closeTooltip(chart) {
+  const [active] = chart?.tooltip?.getActiveElements() ?? [];
+  if (!active) return undefined;
+  chart.tooltip.setActiveElements([], { x: 0, y: 0 });
+  return crosshairTimestamps(chart)?.[active.index];
+}
+
+function openTooltip(chart, index) {
+  const points = chart.getSortedVisibleDatasetMetas().filter(({ data }) => data[index] && !data[index].skip);
+  chart.tooltip.setActiveElements(points.map((meta) => ({ datasetIndex: meta.index, index })), { x: 0, y: 0 });
+}
+
+// The labels of the series switched off in the legend, per canvas and for as
+// long as the page is open: a plan without such a series must not bring it back.
+const hiddenSeries = new WeakMap();
+
+function hiddenSeriesOf(canvas) {
+  const hidden = hiddenSeries.get(canvas) ?? new Set();
+  hiddenSeries.set(canvas, hidden);
+  const chart = canvas._chart;
+  if (chart?.getSortedVisibleDatasetMetas) {
+    const { datasets } = chart.data;
+    for (const { label } of datasets) hidden.delete(label);
+    datasets.forEach(({ label }, i) => { if (!chart.isDatasetVisible(i)) hidden.add(label); });
+  }
+  return hidden;
+}
+
 /**
  * Handles the destruction of old chart instances and creation of new ones.
+ * What the reader did to the old one stays: series switched off in the legend
+ * stay off, and an open tooltip stays open at its moment while there is one.
  */
 export function renderChart(canvas, config) {
-  if (canvas._chart) {
-    chartRegistry.delete(canvas._chart);
-    canvas._chart.destroy();
+  const old = canvas._chart;
+  const openIndex = crosshairTimestamps({ config })?.indexOf(closeTooltip(old)) ?? -1;
+  const hidden = hiddenSeriesOf(canvas);
+  if (old) {
+    chartRegistry.delete(old);
+    old.destroy();
   }
   canvas._chart = new Chart(canvas.getContext("2d"), {
     ...config,
+    ...(hidden.size > 0 ? {
+      data: { ...config.data, datasets: config.data.datasets.map((ds) => (hidden.has(ds.label) ? { ...ds, hidden: true } : ds)) },
+    } : {}),
+    // Without the entry animation the tooltip is placed by the final bars and lines.
+    ...(openIndex >= 0 ? { options: { ...config.options, animation: false } } : {}),
     plugins: [...(config.plugins ?? []), sharedCrosshairPlugin],
   });
+  if (openIndex >= 0) openTooltip(canvas._chart, openIndex);
   chartRegistry.add(canvas._chart);
   const overlay = canvas.parentElement?.querySelector('.chart-empty');
   if (overlay) overlay.style.display = 'none';

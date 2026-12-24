@@ -104,6 +104,42 @@ describe('the car alarm', () => {
     expect(calls.length).toBe(3);
   });
 
+  describe('after a restart during the incident', () => {
+    it('the notification is put up again, but the phone does not buzz a second time', async () => {
+      await updateEvAlarm(settings(), NEWS);
+      await boot();
+      await updateEvAlarm(settings(), null);
+      await updateEvAlarm(settings(), { ...NEWS, message: 'Still.' });
+      await updateEvAlarm(settings(), null);
+      expect(calls.slice(2)).toEqual([['persistent_notification/create', { ...NEWS, message: 'Still.', ...ID }]]);
+    });
+
+    it.each([
+      ['Home Assistant had not got the notification', (service) => service.endsWith('create')],
+      ['the phone message had not been sent', (service) => service === 'notify/phone'],
+    ])('the phone still gets its message when %s', async (_what, fails) => {
+      answer = (service) => { if (fails(service)) throw new TypeError('fetch failed'); return { ok: true }; };
+      await updateEvAlarm(settings(), NEWS);
+      answer = () => ({ ok: true });
+      await boot();
+      calls = [];
+      await updateEvAlarm(settings(), NEWS);
+      expect(services()).toEqual(['persistent_notification/create', 'notify/phone']);
+    });
+
+    it('the next incident is a new one, also when the notification could not be taken away', async () => {
+      await updateEvAlarm(settings(), NEWS);
+      await boot();
+      answer = () => ({ ok: false, status: 500 });
+      await updateEvAlarm(settings(), 'over');
+      answer = () => ({ ok: true });
+      await boot();
+      calls = [];
+      await updateEvAlarm(settings(), NEWS);
+      expect(services()).toEqual(['persistent_notification/create', 'notify/phone']);
+    });
+  });
+
   it('also when the answer to the notification never came', async () => {
     answer = () => { throw new TypeError('fetch failed'); };
     await updateEvAlarm(settings(), NEWS);

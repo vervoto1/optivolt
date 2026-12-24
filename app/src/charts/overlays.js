@@ -259,6 +259,7 @@ function showNegativeInjectionTooltip(chart, hit, event) {
 function hideNegativeInjectionTooltip(chart) {
   const el = chart.canvas.parentNode?.querySelector('.ov-icon-tt');
   if (el) el.style.opacity = '0';
+  chart.canvas.style.cursor = '';
 }
 
 export function makeNegativePriceInjectionPlugin(rows, h) {
@@ -322,7 +323,6 @@ export function makeNegativePriceInjectionPlugin(rows, h) {
       const event = args.event;
       if (!event || event.type === 'mouseout') {
         hideNegativeInjectionTooltip(chart);
-        chart.canvas.style.cursor = '';
         return;
       }
 
@@ -335,13 +335,14 @@ export function makeNegativePriceInjectionPlugin(rows, h) {
 
       if (!hit) {
         hideNegativeInjectionTooltip(chart);
-        chart.canvas.style.cursor = '';
         return;
       }
 
       chart.canvas.style.cursor = 'help';
       showNegativeInjectionTooltip(chart, hit, event);
-    }
+    },
+    // The box outlives the chart, and the next one may have no icon to close it.
+    beforeDestroy: hideNegativeInjectionTooltip,
   };
 }
 

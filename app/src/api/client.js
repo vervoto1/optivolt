@@ -15,6 +15,7 @@ async function requestJson(path, init = {}) {
     method: init.method ?? "GET",
     headers: init.headers,
     body: init.body,
+    signal: init.signal,
   };
 
   const response = await fetch(buildApiUrl(path), options);

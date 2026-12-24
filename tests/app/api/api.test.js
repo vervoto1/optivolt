@@ -13,6 +13,7 @@ import {
   saveStoredSettings,
   requestRemoteSolve,
   fetchLastPlan,
+  fetchPlanStatus,
   fetchServerTimeZone,
   refreshVrmSettings,
   fetchHaEntityState,
@@ -102,11 +103,34 @@ describe('api.js wrappers', () => {
     expect(postJson).toHaveBeenCalledWith('/calculate', {});
   });
 
-  it('fetchLastPlan calls getJson /calculate/last', async () => {
-    getJson.mockResolvedValue({ rows: [1] });
-    const out = await fetchLastPlan();
-    expect(getJson).toHaveBeenCalledWith('/calculate/last');
-    expect(out).toEqual({ rows: [1] });
+  it('fetchLastPlan calls getJson /calculate/last, passes the ETag on and syncs the server clock', async () => {
+    getJson.mockResolvedValue({ rows: [] });
+    const onEtag = vi.fn();
+    const { signal } = new AbortController();
+    expect(await fetchLastPlan({ onEtag, signal })).toEqual({ rows: [] });
+    expect(getJson).toHaveBeenCalledWith('/calculate/last', { signal, headers: undefined, onResponse: expect.any(Function) });
+
+    const { onResponse } = getJson.mock.calls[0][1];
+    const ahead = new Date(Date.now() + 3_600_000).toUTCString();
+    onResponse({ headers: new Headers({ Date: ahead, ETag: 'W/"1"' }) });
+    expect(onEtag).toHaveBeenCalledWith('W/"1"');
+    expect(serverNowMs() - Date.now()).toBeGreaterThan(3_590_000);
+    syncServerClock(undefined);
+  });
+
+  it('fetchLastPlan asks for a 304 when the page has the plan with that ETag', async () => {
+    await fetchLastPlan({ etag: 'W/"1"' });
+    const [, { headers, onResponse }] = getJson.mock.calls[0];
+    // Without its own Cache-Control the browser adds "no-cache", and Express then never answers 304.
+    expect(headers).toEqual({ 'If-None-Match': 'W/"1"', 'Cache-Control': 'max-age=0' });
+    expect(() => onResponse({ headers: new Headers() })).not.toThrow();
+  });
+
+  it('fetchPlanStatus calls getJson /status, and can be given up', async () => {
+    const { signal } = new AbortController();
+    getJson.mockResolvedValue({ lastPlanAtMs: 1 });
+    expect(await fetchPlanStatus({ signal })).toEqual({ lastPlanAtMs: 1 });
+    expect(getJson).toHaveBeenCalledWith('/status', { signal });
   });
 
   it('refreshVrmSettings calls postJson /vrm/refresh-settings', async () => {

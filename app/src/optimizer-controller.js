@@ -4,11 +4,12 @@ import {
   drawPricesStepLines,
   drawLoadPvGrouped,
 } from "./charts.js";
-import { renderTable } from "./table.js";
+import { keepRowInPlace, renderTable } from "./table.js";
 import { debounce, effectiveTargetSoc } from "./utils.js";
 import { saveConfig } from "./config-store.js";
 import { showSaveStatus } from "./save-status.js";
-import { fetchLastPlan, requestRemoteSolve } from "./api/api.js";
+import { serverNowMs } from "./server-clock.js";
+import { fetchLastPlan, fetchPlanStatus, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
 import {
   hydrateSettingsKeys,
@@ -18,6 +19,13 @@ import {
   updateRebalanceNudgeUI,
   updateSummaryUI,
 } from "./state.js";
+
+// How often a visible page looks for a new plan.
+const PLAN_CHECK_INTERVAL_MS = 60_000;
+
+// A plan that lies further ahead of the server's clock than this was made
+// before that clock was set back.
+const MAX_PLAN_AHEAD_MS = 60_000;
 
 // True when a server error message is about `key` ("dischargeEfficiency_percent
 // must be …", "cvPhase.thresholds[0].soc_percent …").
@@ -38,6 +46,7 @@ export function createOptimizerController({ els, services = {} }) {
     drawPricesStepLines,
     drawSocChart,
     fetchLastPlan,
+    fetchPlanStatus,
     renderTable,
     requestRemoteSolve,
     saveConfig,
@@ -58,6 +67,21 @@ export function createOptimizerController({ els, services = {} }) {
   let lastTableRebalanceWindow = null;
   let lastFlowsRenderData = null;
   let lastEvReadyBy = null; // "ready by" deadline of the plan on screen (ISO)
+  let planComputedAtMs = -Infinity; // when the plan on screen was made; -Infinity: unknown
+  let planPreviewAtMs = null; // and its car preview, which the server adds a moment later
+  let planEtag = null; // of the last plan GET /calculate/last sent
+  let planStatus = null; // what the status line says about it: { label, nonOptimal, failures }
+  let planInterval_m = 15; // minutes between two plans, as stored
+  let planCheck = null; // AbortController of the last look for a new plan
+  let solvesRunning = 0; // of this page
+  // While the status line shows a message that the age of the plan must not
+  // replace: tells whether the reason for it is still there.
+  let statusHeld = null;
+  let settingsNotSaved = false; // the last save was refused or failed
+  // The error of a run of this page that had to send its plan to the inverter,
+  // { message, atMs }, until a plan has reached the inverter after it or a run
+  // of this page succeeds.
+  let unsentError = null;
   // Settings keys the user edited in this tab and that no successful save
   // has carried yet, each with the generation of its latest edit. A save
   // sends the form's current value for exactly these keys, whatever value the
@@ -71,6 +95,7 @@ export function createOptimizerController({ els, services = {} }) {
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
+  let rebalanceSavesAtPlan = 0; // that count for rebalancing when the last plan was drawn
   // Saves run one at a time, in order, so they cannot complete out of order.
   let saveChain = Promise.resolve();
   // Server values not yet shown because the control was being typed in
@@ -85,6 +110,8 @@ export function createOptimizerController({ els, services = {} }) {
   }, 600);
 
   async function onRun() {
+    solvesRunning += 1;
+    planCheck?.abort(); // this solve overtakes its answer
     if (typeof persistConfigDebounced.cancel === "function") {
       persistConfigDebounced.cancel();
     }
@@ -101,6 +128,7 @@ export function createOptimizerController({ els, services = {} }) {
     }
 
     let settingsError = null;
+    let writeToVictron = false;
     try {
       // A rejected save (e.g. a 400 for a blank efficiency field) does not
       // stop the solve, which then runs on the settings already stored. The
@@ -109,36 +137,38 @@ export function createOptimizerController({ els, services = {} }) {
       settingsError = await savePendingConfig();
 
       const updateData = !!els.updateDataBeforeRun?.checked;
-      const writeToVictron = !!els.pushToVictron?.checked;
+      writeToVictron = !!els.pushToVictron?.checked;
       const rebalanceSavesAtSolve = saveStarts.get("rebalanceEnabled") ?? 0;
       const result = await deps.requestRemoteSolve({ updateData, writeToVictron });
+      unsentError = null;
       syncRebalanceFromPlan(result?.summary?.rebalanceStatus, rebalanceSavesAtSolve);
 
-      const solverStatus =
-        typeof result?.solverStatus === "string" ? result.solverStatus : "OK";
-      updateRunStatus(solverStatus, writeToVictron);
       // The plan is solved (and, if asked, already written) by now: a panel
       // that fails to draw must not turn that into an "Error" or blank the
       // summary, so render failures are reported separately.
-      const renderFailures = renderPlanResult(result);
-      if (renderFailures.length > 0) {
-        showDisplayFailure(
-          isNonOptimal(solverStatus)
-            ? `Plan status: ${solverStatus}`
-            : writeToVictron ? "Plan calculated and sent to Victron" : "Plan calculated",
-          renderFailures,
-        );
-      }
+      const failures = renderPlanResult(result);
+      setPlanStatus(
+        result,
+        `Plan ${failures.length > 0 ? "calculated" : "updated"}${writeToVictron ? " and sent to Victron" : ""}`,
+        failures,
+      );
+      showPlanStatus({ age: false });
       if (settingsError != null) showSettingsNotSaved(settingsError);
     } catch (err) {
       console.error(err);
-      if (els.status) {
-        const notSaved = settingsError != null ? ` (settings not saved: ${settingsError})` : "";
-        els.status.textContent = `Error: ${err.message}${notSaved}`;
-        els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
+      const failedAtMs = serverNowMs();
+      const notSaved = settingsError != null ? ` (settings not saved: ${settingsError})` : "";
+      if (writeToVictron) {
+        unsentError = { message: err.message, atMs: failedAtMs };
+        // Once the settings are saved it is shown again without them.
+        showRunError(err.message + notSaved, () => settingsError == null && unsentError !== null);
+      } else {
+        // Stays until a plan made after this moment shows that solving works again.
+        showRunError(err.message + notSaved, () => planComputedAtMs <= failedAtMs);
       }
       deps.updateSummaryUI(els, null);
     } finally {
+      solvesRunning -= 1;
       if (runBtn) {
         runBtn.classList.remove('loading');
         runBtn.disabled = false;
@@ -162,12 +192,15 @@ export function createOptimizerController({ els, services = {} }) {
     };
 
     const rows = Array.isArray(result?.rows) ? result.rows : [];
+    planComputedAtMs = Number.isFinite(result?.computedAtMs) ? result.computedAtMs : -Infinity;
+    planPreviewAtMs = result?.evPreview?.computedAtMs ?? null;
+    rebalanceSavesAtPlan = saveStarts.get("rebalanceEnabled") ?? 0;
 
     renderGuarded("plan info", () => deps.updatePlanMeta(els, result.initialSoc_percent, result.tsStart));
     renderGuarded("summary", () => deps.updateSummaryUI(els, result.summary));
     renderGuarded("rebalance notice", () => deps.updateRebalanceNudgeUI(els, result.rebalanceNudge));
 
-    const cfgForViz = getVizConfig();
+    const cfgForViz = getVizConfig(rows);
     lastEvReadyBy = result?.evReadyBy ?? null;
     let evSettings = null;
     renderGuarded("EV settings", () => { evSettings = getEvSettings(); });
@@ -195,18 +228,62 @@ export function createOptimizerController({ els, services = {} }) {
     return failures;
   }
 
-  // Amber notice: the plan itself is fine, only some of its display failed.
-  function showDisplayFailure(prefix, failures) {
+  // `failures`: the panels that could not be drawn (see renderPlanResult).
+  function setPlanStatus(result, label, failures) {
+    const solverStatus = typeof result?.solverStatus === "string" ? result.solverStatus : "OK";
+    const nonOptimal = isNonOptimal(solverStatus);
+    planStatus = { label: nonOptimal ? `Plan status: ${solverStatus}` : label, nonOptimal, failures };
+  }
+
+  // Green, or amber when something is wrong with the plan, with drawing it, or
+  // when it is older than two planning intervals.
+  function showPlanStatus({ age = true } = {}) {
+    statusHeld = null;
     if (!els.status) return;
+    const { label, nonOptimal, failures } = planStatus;
+    const ageMs = planAgeMs();
+    // Not a number that is still being typed.
+    if (!dirtyKeys.has("autoCalculate")) planInterval_m = Number(els.autoCalcInterval?.value) || planInterval_m;
+    const old = Number.isFinite(ageMs) && ageMs > 2 * planInterval_m * 60_000;
     const more = failures.length > 1 ? ` (+${failures.length - 1} more)` : "";
-    els.status.textContent = `${prefix}, but display failed: ${failures[0]}${more}`;
-    els.status.className = "text-sm font-medium text-amber-600 dark:text-amber-400";
+    els.status.textContent = label
+      + (age ? ` (${formatPlanAge(ageMs)})` : "")
+      + (failures.length > 0 ? `, but display failed: ${failures[0]}${more}` : "");
+    els.status.className = `text-sm font-medium ${nonOptimal || failures.length > 0 || old
+      ? "text-amber-600 dark:text-amber-400"
+      : "text-emerald-600 dark:text-emerald-400"}`;
+  }
+
+  // Let the age of the plan count on, unless the status line has something else to say.
+  function refreshPlanStatus() {
+    if (solvesRunning > 0 || statusHeld?.()) return;
+    // Another message had taken its place.
+    if (unsentError) showRunError(unsentError.message, () => unsentError !== null);
+    else if (planStatus) showPlanStatus();
+  }
+
+  // Red, for as long as `isStanding()` is true.
+  function showRunError(message, isStanding) {
+    holdStatus(() => settingsNotSaved || isStanding());
+    if (!els.status) return;
+    els.status.textContent = `Error: ${message}`;
+    els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
+  }
+
+  // Keep the message on the status line for as long as `isHeld()` is true; null lets go.
+  function holdStatus(isHeld) {
+    statusHeld = isHeld;
+  }
+
+  function planAgeMs() {
+    return Math.max(0, serverNowMs() - planComputedAtMs);
   }
 
   // Red notice put in front of whatever the run reported: the plan on screen
   // was computed from the previously stored settings, not the edited form.
   function showSettingsNotSaved(message) {
     if (!els.status) return;
+    holdStatus(() => settingsNotSaved);
     els.status.textContent =
       `Settings not saved: ${message}. ${els.status.textContent} (using the previously saved settings)`;
     els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
@@ -219,39 +296,86 @@ export function createOptimizerController({ els, services = {} }) {
   async function hydrateFromCachedPlan() {
     let result;
     try {
-      result = await deps.fetchLastPlan();
+      result = await deps.fetchLastPlan({ onEtag: (etag) => { planEtag = etag; } });
     } catch {
       return null;
     }
-    if (!Array.isArray(result?.rows) || result.rows.length === 0) return null;
+    if (!hasRows(result)) return null;
 
     // A render failure still returns { ageMs }: falling back to a solve would
     // only hit the same failure on an identical payload.
-    const renderFailures = renderPlanResult(result);
+    setPlanStatus(result, "Plan loaded", renderPlanResult(result));
+    showPlanStatus({ age: !planStatus.nonOptimal });
+    return { ageMs: planAgeMs() };
+  }
 
-    const ageMs = Number.isFinite(result.computedAtMs)
-      ? Math.max(0, Date.now() - result.computedAtMs)
-      : Infinity;
+  // While the page is visible, look for a new plan every minute, and at once
+  // when the page is shown again.
+  function followServerPlans() {
+    const check = () => { if (!document.hidden) void checkForNewPlan(); };
+    setInterval(check, PLAN_CHECK_INTERVAL_MS);
+    document.addEventListener("visibilitychange", check);
+  }
 
-    const solverStatus =
-      typeof result.solverStatus === "string" ? result.solverStatus : "OK";
-    if (renderFailures.length > 0) {
-      showDisplayFailure(
-        isNonOptimal(solverStatus)
-          ? `Plan status: ${solverStatus}`
-          : `Plan loaded (${formatPlanAge(ageMs)})`,
-        renderFailures,
-      );
-    } else if (els.status) {
-      if (isNonOptimal(solverStatus)) {
-        els.status.textContent = `Plan status: ${solverStatus}`;
-        els.status.className = "text-sm font-medium text-amber-600 dark:text-amber-400";
-      } else {
-        els.status.textContent = `Plan loaded (${formatPlanAge(ageMs)})`;
-        els.status.className = "text-sm font-medium text-emerald-600 dark:text-emerald-400";
-      }
+  // Draw the server's plan if it is newer than the one on screen. This only
+  // reads: whatever the answer is, it starts no solve and saves nothing.
+  async function checkForNewPlan() {
+    refreshPlanStatus();
+    if (solvesRunning > 0 || isPlanTextSelected()) return;
+    planCheck?.abort(); // no answer in a minute: ask again
+    const check = new AbortController();
+    planCheck = check;
+    if (unsentError) void checkPlanSent(check.signal);
+    let result;
+    let etag = null;
+    try {
+      result = await deps.fetchLastPlan({
+        etag: planEtag, onEtag: (value) => { etag = value; }, signal: check.signal,
+      });
+    } catch {
+      return; // the same plan (304), none yet (404), no access, or no server
     }
-    return { ageMs };
+    if (check.signal.aborted || isPlanTextSelected() || !hasRows(result)) return;
+    planEtag = etag;
+    if (!isNewPlan(result)) return;
+
+    syncRebalanceFromPlan(result.summary?.rebalanceStatus, rebalanceSavesAtPlan);
+    const failures = keepRowInPlace([els.table, els.evScheduleTable], () => renderPlanResult(result));
+    setPlanStatus(result, "Plan loaded", failures);
+    refreshPlanStatus();
+  }
+
+  // Let go of the error of a run that had to send its plan once a plan has
+  // reached the inverter after it. No answer, or one that says nothing, keeps it.
+  async function checkPlanSent(signal) {
+    let status;
+    try {
+      status = await deps.fetchPlanStatus({ signal });
+    } catch {
+      return;
+    }
+    if (signal.aborted || !(status?.lastPlanAtMs > unsentError.atMs)) return;
+    unsentError = null;
+    refreshPlanStatus();
+  }
+
+  // Never an older plan over a newer one, unless the server's clock was set
+  // back: by that clock the plan on screen then comes from the future, and it
+  // would hold back every new plan until the clock has caught up with it.
+  function isNewPlan({ computedAtMs, evPreview }) {
+    // The server can send a plan just before its car preview is ready: that
+    // preview then comes with the same `computedAtMs`.
+    if (computedAtMs === planComputedAtMs) return (evPreview?.computedAtMs ?? null) !== planPreviewAtMs;
+    const clockSetBack = planComputedAtMs - serverNowMs() > MAX_PLAN_AHEAD_MS;
+    return computedAtMs > (clockSetBack ? -Infinity : planComputedAtMs);
+  }
+
+  // Drawing a plan replaces its text, and with it a selection somebody made to copy it.
+  function isPlanTextSelected() {
+    const selection = document.getSelection();
+    if (selection.isCollapsed) return false;
+    const range = selection.getRangeAt(0);
+    return [...document.querySelectorAll("#panel-optimizer, #panel-ev")].some((panel) => range.intersectsNode(panel));
   }
 
   function onTableDisplayChange(event) {
@@ -268,7 +392,7 @@ export function createOptimizerController({ els, services = {} }) {
     if (!lastTableRows.length) return false;
     deps.renderTable({
       rows: lastTableRows,
-      cfg: getVizConfig(),
+      cfg: getVizConfig(lastTableRows),
       targets: { table: els.table, tableUnit: els.tableUnit },
       showKwh: !!els.tableKwh?.checked,
       showDess: !!els.tableDess?.checked,
@@ -362,6 +486,7 @@ export function createOptimizerController({ els, services = {} }) {
       // is on the Optimizer tab only. Goes away with the save that carries
       // everything again.
       showSaveStatus(els.saveStatus, "settings", settingsError);
+      settingsNotSaved = settingsError != null;
       return settingsError;
     });
     // saveDirtySettings never rejects; this keeps the chain alive even if it
@@ -480,6 +605,7 @@ export function createOptimizerController({ els, services = {} }) {
   async function persistConfig() {
     const settingsError = await savePendingConfig();
     if (settingsError != null && els.status) {
+      holdStatus(() => settingsNotSaved);
       els.status.textContent = `Settings error: ${settingsError}`;
       els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
     }
@@ -495,7 +621,9 @@ export function createOptimizerController({ els, services = {} }) {
   // tab stops showing a stale "on" (which also hides the rebalance notice).
   // The checkbox is left alone while the user's edit of it is unsaved, or when
   // a save of it started while the solve ran (the plan then predates that
-  // save). Cached plans are never used: they can predate the settings.
+  // save). A plan the server made by itself can predate the save too: there,
+  // one drawn since that save must lie in between. The plan at page load is
+  // never used: the settings were just read.
   function syncRebalanceFromPlan(rebalanceStatus, savesAtSolve) {
     const checkbox = els.rebalanceEnabled;
     if (!checkbox) return;
@@ -505,29 +633,12 @@ export function createOptimizerController({ els, services = {} }) {
     checkbox.checked = rebalanceStatus !== "disabled";
   }
 
-  function updateRunStatus(solverStatus, writeToVictron) {
-    if (!els.status) return;
-
-    const nonOptimal = isNonOptimal(solverStatus);
-
-    let label;
-    let colorClass = "text-emerald-600 dark:text-emerald-400";
-
-    if (nonOptimal) {
-      label = `Plan status: ${solverStatus}`;
-      colorClass = "text-amber-600 dark:text-amber-400";
-    } else if (writeToVictron) {
-      label = "Plan updated and sent to Victron";
-    } else {
-      label = "Plan updated";
-    }
-    els.status.textContent = label;
-    els.status.className = `text-sm font-medium ${colorClass}`;
-  }
-
-  function getVizConfig() {
+  // The step is that of the plan: the field may hold a number being typed, or
+  // one the plan was not made with.
+  function getVizConfig(rows) {
+    const step_m = (rows[1]?.timestampMs - rows[0]?.timestampMs) / 60_000;
     return {
-      stepSize_m: Number(els.step?.value),
+      stepSize_m: step_m > 0 ? step_m : Number(els.step?.value),
       batteryCapacity_Wh: Number(els.cap?.value),
     };
   }
@@ -543,6 +654,8 @@ export function createOptimizerController({ els, services = {} }) {
 
   return {
     debounceRun,
+    followServerPlans,
+    holdStatus,
     hydrateFromCachedPlan,
     hydrateServerSettings,
     markSettingsDirty,
@@ -555,6 +668,10 @@ export function createOptimizerController({ els, services = {} }) {
     renderScheduleTable,
     trackSettingsEdits,
   };
+}
+
+function hasRows(result) {
+  return Array.isArray(result?.rows) && result.rows.length > 0;
 }
 
 function isNonOptimal(solverStatus) {

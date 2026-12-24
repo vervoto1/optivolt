@@ -1307,6 +1307,214 @@ describe('ev-actuator — a charge of ours that stops by itself', () => {
   });
 });
 
+describe('ev-actuator — a car that refuses the first start of a block', () => {
+  const MIN = 60_000;
+  let t;
+  let shown;   // what Home Assistant shows for the switch
+  let answers; // what Home Assistant does with a start: an error, or null when the car starts
+  let stopsFail;
+  let log;     // [minute, service] of every call
+  let told;    // [minute, news] of every message the alarm got
+  let car;     // the decision's view of the car
+
+  const refusal = () => new Error('HA service switch.turn_on returned 500');
+
+  beforeEach(async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    t = NOW;
+    shown = 'off';
+    answers = refusal;
+    stopsFail = false;
+    log = [];
+    told = [];
+    car = { liveSoc_percent: 40, targetSoc_percent: 80 };
+    loadSettings.mockResolvedValue(settings());
+    getLastPlan.mockImplementation(() => plan({ computedAtMs: t }));
+    fetchHaEntityState.mockImplementation(async () => ({ state: shown }));
+    callHaService.mockImplementation(async ({ service }) => {
+      log.push([(t - NOW) / MIN, service]);
+      const error = service === 'turn_on' ? answers() : stopsFail && refusal();
+      if (error) throw error;
+      shown = service === 'turn_on' ? 'on' : 'off';
+    });
+    updateEvAlarm.mockImplementation(async (_settings, news) => { if (news?.message) told.push([(t - NOW) / MIN, news]); });
+    wants(false);
+    await tick(); // seed: off
+    wants(true);  // from minute 1
+  });
+
+  afterEach(() => {
+    callHaService.mockReset();
+    updateEvAlarm.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  const wants = (on, over = {}) => computeEvDecision.mockImplementation(async () => decision(
+    { ...(on ? { is_charging: true, ev_charge_A: 16 } : { mode: 'idle' }), ...car, ...over },
+  ));
+  const tick = async () => { const r = await runActuatorTick(t); t += MIN; return r; };
+  const ticks = async (n) => { let r; for (let i = 0; i < n; i++) r = await tick(); return r; };
+  const starts = () => log.filter(([, s]) => s === 'turn_on').map(([minute]) => minute);
+  /** The minutes at which the alarm had something to tell. */
+  const toldAt = () => told.map(([minute]) => minute);
+  const news = () => updateEvAlarm.mock.lastCall[1];
+
+  it('the owner is told once the try at 12 minutes and the one after it have failed, and the tries go on as before', async () => {
+    await ticks(17);
+    expect(toldAt()).toEqual([]);
+    await tick();
+    expect(starts()).toEqual([1, 2, 4, 8, 13, 18]);
+    await tick();
+    expect(told).toEqual([[19, {
+      title: 'OptiVolt: the car does not start charging',
+      message: 'OptiVolt has tried to start the car since 14 Nov, 23:14, 6 times so far, but it does not charge. '
+        + 'It is at 40 % and should get to 80 %. '
+        + 'OptiVolt goes on trying every 5 minutes for as long as the plan wants to charge. '
+        + 'Check the plug, the wall charger and the charge limit in the car, or start the charge in the car\'s app.',
+    }]]);
+    await ticks(12);
+    expect(starts().slice(6)).toEqual([23, 28]);
+  });
+
+  it.each([
+    ['fell asleep unseen: the try at 12 minutes works', 4],
+    ['is slow to wake as well: the one after it works', 5],
+  ])('not for a car that %s', async (_what, refusals) => {
+    answers = () => (starts().length > refusals ? null : refusal());
+    await ticks(8 * 60);
+    expect(starts().length).toBe(refusals + 1);
+    expect(told).toEqual([]);
+  });
+
+  describe('a start that got no answer in time is no refusal while it can still show', () => {
+    const noAnswer = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+
+    it.each([
+      ['the fifth', 12, 1, 10],
+      ['the sixth', 17, 1, 10],
+      ['the sixth, and the one after it is refused because the car charges', 17, 1, 11],
+    ])('%s: it shows after ten minutes, and the owner is not told', async (_which, before, lost, later) => {
+      await ticks(before);
+      answers = noAnswer;
+      await ticks(lost);
+      answers = refusal; // "is_charging"
+      await ticks(later);
+      shown = 'on';
+      await ticks(60);
+      expect(told).toEqual([]);
+      wants(false);
+      await tick();
+      expect(log.at(-1)[1]).toBe('turn_off');
+    });
+
+    it('but a Home Assistant that never answers does not keep the message away', async () => {
+      answers = noAnswer;
+      await ticks(60);
+      expect(starts()[5]).toBe(18);
+      expect(toldAt()[0]).toBe(18 + 12);
+    });
+  });
+
+  it.each([
+    ['whole quarters with an hour between them', 15, 60],
+    ['pieces of five minutes', 5, 10],
+    ['a quarter that new plans keep moving, wanted for one tick', 1, 14],
+  ])('a block that comes in pieces does not keep it away: %s', async (_what, on, off) => {
+    for (let i = 0; i < 7; i++) {
+      wants(true);
+      await ticks(on);
+      wants(false);
+      await ticks(off);
+    }
+    const sixth = starts()[5];
+    // On the first tick after the sixth try on which the plan wants to charge.
+    expect(toldAt()[0]).toBe(on > 1 ? sixth + 1 : sixth + on + off);
+    expect(told[0][1].message).toContain('since 14 Nov, 23:14, 6 times so far');
+  });
+
+  it('while the plan does not want to charge there is nothing to tell', async () => {
+    await ticks(18); // the sixth try goes out at minute 18
+    wants(false);
+    await ticks(60);
+    expect(told).toEqual([]);
+    wants(true);
+    await tick();
+    expect(toldAt()).toEqual([79]);
+  });
+
+  it.each([
+    ['charged', async () => { shown = 'on'; await tick(); shown = 'off'; wants(false); await tick(); }],
+    ['was unplugged', async () => { wants(false, { plugConnected: false }); await tick(); }],
+    ['was full', async () => { car.liveSoc_percent = 78; wants(false); await tick(); car.liveSoc_percent = 40; }],
+  ])('the count starts again after the car %s', async (_what, happens) => {
+    await ticks(17); // five were refused
+    await happens();
+    expect(updateEvAlarm.mock.calls.slice(-2).map(([, n]) => n)).toContain('over');
+    wants(false);
+    await ticks(20);
+    log.length = 0;
+    wants(true);
+    await ticks(17);
+    expect(starts().length).toBe(5);
+    await tick();
+    expect(told).toEqual([]);
+    await tick();
+    expect(toldAt().length).toBe(1);
+  });
+
+  it.each([[77, true], [78, false], [null, false]])('at a level of %s of 80: %s', async (level, isTold) => {
+    car.liveSoc_percent = level;
+    await ticks(60);
+    expect(told.length > 0).toBe(isTold);
+  });
+
+  it('not when the switch shows that somebody else has the car charging already', async () => {
+    shown = 'on';
+    await ticks(60);
+    expect(starts().length).toBeGreaterThan(6);
+    expect(told).toEqual([]);
+  });
+
+  it('a stop that the plan wants goes out at once when such a start shows after all', async () => {
+    await ticks(30);
+    shown = 'on';
+    wants(false);
+    const minute = (t - NOW) / MIN;
+    await tick();
+    expect(log.at(-1)).toEqual([minute, 'turn_off']);
+    expect(news()).toBe('over');
+  });
+
+  it('the new starts of a car that had stopped by itself, and stops, do not count for the next block', async () => {
+    answers = () => null;
+    await ticks(5);
+    shown = 'off'; // from minute 6
+    answers = refusal;
+    stopsFail = true;
+    await ticks(9);
+    expect(starts()).toEqual([1, 11, 12, 14]);
+    wants(false);
+    await ticks(15);
+    expect(log.filter(([, service]) => service === 'turn_off').length).toBe(4); // then the "off" proves it
+    log.length = 0;
+    wants(true);
+    await ticks(18);
+    expect(starts().length).toBe(6);
+    expect(told).toEqual([]);
+    await tick();
+    expect(told.length).toBe(1);
+  });
+
+  it('the refused new starts of a car that had stopped by itself have their own message', async () => {
+    answers = () => null;
+    await ticks(5);
+    shown = 'off';
+    answers = refusal;
+    await ticks(60);
+    expect(new Set(told.map(([, { title }]) => title))).toEqual(new Set(['OptiVolt: the car has stopped charging']));
+  });
+});
+
 describe('ev-actuator — control loop lifecycle', () => {
   beforeEach(() => {
     vi.useFakeTimers();

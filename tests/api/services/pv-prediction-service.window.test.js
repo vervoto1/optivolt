@@ -151,6 +151,40 @@ describe('runPvForecast — planning window', () => {
     expect(result.truncatedAt).toBe(new Date(NOW_MS + 45 * HOUR_MS).toISOString());
   });
 
+  describe('when ICON seamless failed and can be tried again', () => {
+    const d2Only = { records: forecastIrradiance(45), nullTimes: [], extensionError: 'status 503' };
+    const complete = { records: forecastIrradiance(72), nullTimes: [] };
+
+    it('uses what the repeat brings, without a warning', async () => {
+      fetchExtendedForecastIrradiance.mockResolvedValue({ ...d2Only, retryExtension: async () => complete });
+      const result = await runPvForecast(withHorizon('on'));
+      expect(result).not.toHaveProperty('truncatedAt');
+      expect(result.forecast.values).toHaveLength(slotsBetween(NOW_MS, EXTENDED_END_MS));
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('says so when an earlier answer takes its place, and how old that is', async () => {
+      const retryExtension = async () => ({ ...complete, extensionError: 'status 503', extensionReceivedMs: NOW_MS - 95 * 60_000 });
+      fetchExtendedForecastIrradiance.mockResolvedValue({ ...d2Only, retryExtension });
+      const result = await runPvForecast(withHorizon('on'));
+      expect(result).not.toHaveProperty('truncatedAt');
+      expect(warn.mock.calls).toEqual([['[predict] ICON seamless irradiance unavailable, using its answer of 95 min ago: status 503']]);
+    });
+
+    it.each([
+      ['the irradiance archive', fetchArchiveIrradiance],
+      ['Home Assistant', fetchHaStats],
+    ])('is not tried again when %s fails: then the whole forecast is, by the caller', async (_what, other) => {
+      const retryExtension = vi.fn(async () => complete);
+      fetchExtendedForecastIrradiance.mockResolvedValue({ ...d2Only, retryExtension });
+      other.mockImplementation(() => new Promise((_resolve, reject) => { setTimeout(() => reject(new Error('busy')), 5000); }));
+      const failed = expect(runPvForecast(withHorizon('on'))).rejects.toThrow('busy');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+      expect(retryExtension).not.toHaveBeenCalled();
+    });
+  });
+
   it('checks coverage per 15-minute slot in 15min mode', async () => {
     const config = withHorizon('on', 1, { ...baseConfig, pvConfig: { ...baseConfig.pvConfig, pvMode: '15min', historyDays: 7 } });
     const gap = Date.parse('2026-03-22T09:15:00Z');
