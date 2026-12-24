@@ -223,6 +223,18 @@ describe('what makes a number count', () => {
     expect([$('gimp').value, page.sent()]).toEqual(['16000', []]);
   });
 
+  it('the old number again, after a save whose answer got lost: that is a change, for the new one may be stored', async () => {
+    await page.open();
+    page.server.on = ({ method }) => (method === 'POST' ? 'unheard' : undefined);
+    edit($('cap'), '30000');
+    await pass(1000);
+    expect(page.server.settings.batteryCapacity_Wh).toBe(30000);
+    page.server.on = () => undefined;
+    edit($('cap'), '35000');
+    await pass(1000);
+    expect([page.server.settings.batteryCapacity_Wh, bar()]).toEqual([35000, '']);
+  });
+
   it('a number that is the same as the stored one is shown as that again', async () => {
     await page.open();
     typeIn($('minsoc'), '010');
