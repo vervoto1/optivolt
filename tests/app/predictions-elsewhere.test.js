@@ -384,6 +384,19 @@ describe('the prediction settings', () => {
     expect($('pred-pv-lat').value).toBe('52.5');
   });
 
+  it('a field that is left after two answers shows the last one', async () => {
+    await open();
+    focus('pred-pv-lat');
+    for (const [latitude, days] of [[52.5, '30'], [53, '40']]) {
+      elsewhere('pvConfig.latitude', latitude);
+      type('pred-pv-history', days);
+      await saved();
+    }
+    expect($('pred-pv-lat').value).toBe('51');
+    $('pred-pv-lat').blur();
+    expect($('pred-pv-lat').value).toBe('53');
+  });
+
   it('a sensor added elsewhere can be chosen, and the chosen ones stay', async () => {
     await open();
     elsewhere('sensors', FIELDS.sensors[1]);

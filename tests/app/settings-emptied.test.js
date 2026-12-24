@@ -389,6 +389,14 @@ describe('an emptied field and the rest of the page', () => {
     expect(methods()).toEqual([]);
   });
 
+  it('a refresh from VRM is what is stored from then on', async () => {
+    page.controller.hydrateServerSettings({ ...server.settings, maxChargePower_W: 9000 });
+    focus(page.els.pchg);
+    page.edit('pchg', '');
+    await leave(page.els.pchg);
+    expect([page.els.pchg.value, methods()]).toEqual(['9000', []]);
+  });
+
   it('charts and tables go on with the stored numbers', async () => {
     const [renderTable, drawSocChart] = [vi.fn(), vi.fn()];
     open({ ...HOUSE, evEnabled: true }, { renderTable, drawSocChart, requestRemoteSolve: async () => ({ rows: [{ timestampMs: 0 }], summary: {} }) });
