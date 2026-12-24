@@ -33,6 +33,15 @@ describe('getJson', () => {
   });
 });
 
+describe('getJson with a signal', () => {
+  it('hands it to fetch, so that the request can be given up', async () => {
+    mockFetch({ ok: true });
+    const { signal } = new AbortController();
+    await getJson('/test', { signal });
+    expect(global.fetch.mock.lastCall[1].signal).toBe(signal);
+  });
+});
+
 describe('postJson', () => {
   beforeEach(() => {
     vi.clearAllMocks();

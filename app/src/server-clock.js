@@ -3,8 +3,9 @@
 // The planner decides by its own clock which slots fall before or after a
 // switch instant (the end of net metering), so a status that says which
 // regime is active now must use that clock too, not a browser clock that may
-// be off. The offset is learned from the Date header of a server response
-// (see fetchServerTimeZone); until then it is 0 (the browser's clock).
+// be off. So must the age of a plan. The offset is learned from the Date
+// header of a server response (see fetchServerTimeZone and fetchLastPlan);
+// until then it is 0 (the browser's clock).
 
 let offsetMs = 0;
 

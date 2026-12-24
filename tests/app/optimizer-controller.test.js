@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
 
 function checkbox(checked = false) {
@@ -782,5 +782,258 @@ describe('optimizer controller — render failure isolation', () => {
 
     await expect(controller.onRun()).resolves.toBeUndefined();
     expect(services.drawLoadPvGrouped).toHaveBeenCalled();
+  });
+});
+
+describe('optimizer controller — an open page follows the server', () => {
+  const MINUTE = 60_000;
+  const NOW = Date.parse('2026-12-24T09:00:00Z');
+  const row = (timestampMs, soc_percent = 50) => ({ tIdx: 0, timestampMs, soc_percent });
+  const plan = (computedAtMs, overrides = {}) => ({
+    initialSoc_percent: 42, rows: [row(NOW), row(NOW + 15 * MINUTE)], solverStatus: 'Optimal', summary: {}, computedAtMs, ...overrides,
+  });
+  const status = (els) => [els.status.textContent, /emerald|amber|red/.exec(els.status.className)?.[0]];
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  /** A page that shows a plan of NOW and follows the server, which has `next`. */
+  async function openPage(services = {}, els = {}) {
+    const page = setupControllerWith(services);
+    Object.assign(page.els, els);
+    page.services.fetchLastPlan.mockResolvedValue(plan(NOW));
+    await page.controller.hydrateFromCachedPlan();
+    page.controller.followServerPlans();
+    page.services.renderTable.mockClear();
+    page.services.fetchLastPlan.mockClear();
+    return page;
+  }
+
+  let removeListeners;
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const added = [];
+    const add = document.addEventListener.bind(document);
+    vi.spyOn(document, 'addEventListener').mockImplementation((...args) => { added.push(args); add(...args); });
+    removeListeners = () => { for (const args of added) document.removeEventListener(...args); };
+  });
+  afterEach(() => {
+    removeListeners();
+    getSelection().removeAllRanges();
+    vi.useRealTimers();
+  });
+
+  it('draws nothing while its own solve runs, and drops the answer that solve has overtaken', async () => {
+    const { controller, els, services } = await openPage();
+    let answerCheck;
+    services.fetchLastPlan.mockReturnValue(new Promise((resolve) => { answerCheck = resolve; }));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const { signal } = services.fetchLastPlan.mock.lastCall[0];
+    expect(signal.aborted).toBe(false);
+
+    let answerSolve;
+    services.requestRemoteSolve.mockReturnValue(new Promise((resolve) => { answerSolve = resolve; }));
+    const run = controller.onRun();
+    expect(signal.aborted).toBe(true);
+    answerCheck(plan(NOW + 2 * MINUTE));
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
+    expect(services.fetchLastPlan).toHaveBeenCalledTimes(1);
+    expect(services.renderTable).not.toHaveBeenCalled();
+    expect(els.status.textContent).toBe('Calculating…');
+
+    answerSolve(plan(NOW + 4 * MINUTE));
+    await run;
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(status(els)).toEqual(['Plan updated', 'emerald']);
+
+    // The server still has an older plan: never over the newer one.
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + 2 * MINUTE));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(status(els)).toEqual(['Plan updated (1 min ago)', 'emerald']);
+  });
+
+  it('waits for the last of two overlapping solves', async () => {
+    const { controller, services } = await openPage();
+    const answers = [];
+    services.requestRemoteSolve.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    const runs = [controller.onRun(), controller.onRun()];
+    await settle();
+    answers[0](plan(NOW + MINUTE));
+    await runs[0];
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(services.fetchLastPlan).not.toHaveBeenCalled();
+    answers[1](plan(NOW + 2 * MINUTE));
+    await runs[1];
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchLastPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up on a request that hangs when the next one is due', async () => {
+    const { services } = await openPage();
+    services.fetchLastPlan.mockReturnValueOnce(new Promise(() => {}));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchLastPlan.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the ETag of the last plan it got, not that of an answer it could not use', async () => {
+    const answer = (etag, body) => ({ onEtag }) => { onEtag(etag); return Promise.resolve(body); };
+    const { controller, services } = setupController();
+    services.fetchLastPlan.mockImplementation(answer('"load"', plan(NOW)));
+    await controller.hydrateFromCachedPlan();
+    controller.followServerPlans();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchLastPlan.mock.lastCall[0].etag).toBe('"load"');
+    services.fetchLastPlan.mockImplementation(answer('"a"', plan(NOW + 1)));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    services.fetchLastPlan.mockImplementation(answer('"login"', '<html>'));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchLastPlan.mock.lastCall[0].etag).toBe('"a"');
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchLastPlan.mock.lastCall[0].etag).toBe('"a"');
+  });
+
+  it('draws the car preview that the server finished after the plan itself', async () => {
+    const { services } = await openPage();
+    const evPreview = { rows: [row(NOW, 60)], summary: {}, computedAtMs: NOW + 5 };
+    services.fetchLastPlan.mockResolvedValue(plan(NOW, { evPreview }));
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
+    expect(services.updateEvPanel).toHaveBeenCalledTimes(2);
+    expect(services.updateEvPanel.mock.lastCall[4]).toBe(evPreview);
+  });
+
+  it('waits with drawing while text of the plan is selected', async () => {
+    const panel = document.createElement('main');
+    panel.id = 'panel-optimizer';
+    panel.textContent = '12.34';
+    const other = document.createElement('p');
+    other.textContent = 'elsewhere';
+    document.body.append(panel, other);
+    const { services } = await openPage();
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE));
+
+    getSelection().selectAllChildren(panel);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(services.fetchLastPlan).not.toHaveBeenCalled();
+    expect(getSelection().toString()).toBe('12.34');
+
+    // Selected while the answer was on its way.
+    getSelection().removeAllRanges();
+    services.fetchLastPlan.mockImplementationOnce(() => {
+      getSelection().selectAllChildren(panel);
+      return Promise.resolve(plan(NOW + MINUTE));
+    });
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.renderTable).not.toHaveBeenCalled();
+
+    // A selection that the plan is no part of does not hold it up.
+    getSelection().selectAllChildren(other);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(getSelection().toString()).toBe('elsewhere');
+  });
+
+  it('keeps "Settings not saved" until the settings are saved, then goes on counting', async () => {
+    const { controller, els, services } = await openPage();
+    services.saveConfig.mockRejectedValue(new Error('maxSoc_percent (5) is too low'));
+    controller.markSettingsDirty('tableShowKwh');
+    await controller.persistConfig();
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE));
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(status(els)).toEqual(['Settings error: maxSoc_percent (5) is too low', 'red']);
+
+    services.requestRemoteSolve.mockResolvedValue(plan(NOW + 2 * MINUTE));
+    await controller.onRun();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(els.status.textContent).toMatch(/^Settings not saved: .* Plan updated \(using/);
+
+    services.saveConfig.mockResolvedValue(undefined);
+    await controller.persistConfig();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(status(els)).toEqual(['Plan updated (2 min ago)', 'emerald']);
+  });
+
+  it('keeps the error of a failed solve until a plan made after it', async () => {
+    const { controller, els, services } = await openPage();
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    services.requestRemoteSolve.mockRejectedValue(new Error('infeasible'));
+    await controller.onRun();
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE)); // made before the failure
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(status(els)).toEqual(['Error: infeasible', 'red']);
+
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + 3 * MINUTE + 1));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(status(els)).toEqual(['Plan loaded (1 min ago)', 'emerald']);
+  });
+
+  it('leaves the message of another part of the page alone until that part lets go', async () => {
+    const { controller, els, services } = await openPage();
+    let held = true;
+    els.status.textContent = 'VRM error: 502';
+    controller.holdStatus(() => held);
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE));
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(services.renderTable).toHaveBeenCalledTimes(1);
+    expect(els.status.textContent).toBe('VRM error: 502');
+    held = false;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(els.status.textContent).toBe('Plan loaded (2 min ago)');
+  });
+
+  it('says nothing about a plan it does not have', async () => {
+    const { controller, els, services } = setupController();
+    els.status.textContent = 'Error: no plan';
+    services.fetchLastPlan.mockRejectedValue(new Error('No plan computed yet'));
+    controller.followServerPlans();
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(els.status.textContent).toBe('Error: no plan');
+  });
+
+  it('measures two planning intervals by the stored setting, not by a number being typed', async () => {
+    const autoCalcInterval = input('20');
+    const { controller, els } = await openPage({}, { autoCalcInterval });
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
+    autoCalcInterval.value = '1';
+    controller.markSettingsDirty('autoCalculate');
+    await vi.advanceTimersByTimeAsync(37 * MINUTE);
+    expect(status(els)).toEqual(['Plan loaded (40 min ago)', 'emerald']);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(status(els)).toEqual(['Plan loaded (41 min ago)', 'amber']);
+  });
+
+  it('keeps naming a display failure, with the age of the plan', async () => {
+    const { els } = await openPage({ drawSocChart: vi.fn(() => { throw new Error('bad'); }) });
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(status(els)).toEqual(['Plan loaded (2 min ago), but display failed: SoC chart: bad', 'amber']);
+  });
+
+  it('draws with the step of the plan, not with a step size being typed', async () => {
+    const { els, services } = await openPage();
+    els.step.value = '1';
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.renderTable.mock.lastCall[0].cfg.stepSize_m).toBe(15);
+    expect(services.drawSocChart.mock.lastCall[2]).toBe(15);
+  });
+
+  it('follows a rebalance the server ended, unless the switch was just used here', async () => {
+    const rebalanceEnabled = checkbox(true);
+    const { controller, services } = await openPage({}, { rebalanceEnabled });
+    controller.markSettingsDirty('rebalanceEnabled');
+    services.snapshotUI.mockReturnValue({ rebalanceEnabled: true });
+    await controller.persistConfig();
+    // May have been made before that save.
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + MINUTE, { summary: { rebalanceStatus: 'disabled' } }));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(rebalanceEnabled.checked).toBe(true);
+    services.fetchLastPlan.mockResolvedValue(plan(NOW + 2 * MINUTE, { summary: { rebalanceStatus: 'disabled' } }));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(rebalanceEnabled.checked).toBe(false);
+    expect(services.saveConfig).toHaveBeenCalledTimes(1);
   });
 });

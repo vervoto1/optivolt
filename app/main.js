@@ -233,6 +233,7 @@ async function boot() {
   // there is no cached plan (fresh server start); refresh a stale one in the
   // background — the UI is already populated either way.
   const cached = await optimizer.hydrateFromCachedPlan();
+  optimizer.followServerPlans();
   if (!cached) {
     await optimizer.onRun();
   } else if (cached.ageMs > CACHED_PLAN_MAX_AGE_MS) {
@@ -243,15 +244,18 @@ async function boot() {
 // ---------- Actions ----------
 async function onRefreshVrmSettings() {
   try {
+    optimizer.holdStatus(() => true);
     if (els.status) els.status.textContent = "Refreshing system settings from VRM…";
     const payload = await refreshVrmSettings();
     const saved = payload?.settings || {};
     // Fields with an unsaved edit keep it; the rest show the stored values.
     optimizer.hydrateServerSettings(saved);
     optimizerQuickSettings?.refresh();
+    optimizer.holdStatus(null);
     if (els.status) els.status.textContent = "System settings saved from VRM.";
   } catch (err) {
     console.error(err);
+    optimizer.holdStatus(() => true); // the age of the plan must not replace an error
     if (els.status) els.status.textContent = `VRM error: ${err.message}`;
   }
 }
