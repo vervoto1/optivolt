@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../app/src/charts.js', () => ({
   SOLUTION_COLORS: {
@@ -16,7 +16,7 @@ vi.mock('../../app/src/charts.js', () => ({
   },
 }));
 
-import { renderTable } from '../../app/src/table.js';
+import { keepRowInPlace, renderTable } from '../../app/src/table.js';
 
 function makeRow(overrides = {}) {
   return {
@@ -343,5 +343,56 @@ describe('renderTable', () => {
     const rows = [makeRow()];
     renderTable({ rows, cfg: { stepSize_m: 15 }, targets: { table }, showKwh: false, evSettings: undefined });
     expect(table.innerHTML).toContain('<thead>');
+  });
+});
+
+describe('keepRowInPlace', () => {
+  const SLOT = 15 * 60_000;
+  const START = Date.parse('2024-01-15T08:15:00Z');
+  const ROW_px = 20;
+  const HEAD_px = 40;
+
+  /** A table on a page scrolled so that the table's top is at `top` px, with a layout of ROW_px per row. */
+  function page(top) {
+    const table = document.createElement('table');
+    document.body.append(table);
+    const view = { top };
+    vi.spyOn(window, 'scrollBy').mockImplementation((_x, y) => { view.top -= y; });
+    vi.spyOn(HTMLTableRowElement.prototype, 'getBoundingClientRect').mockImplementation(function rect() {
+      const i = [...table.tBodies[0].rows].indexOf(this);
+      const y = i < 0 ? view.top : view.top + HEAD_px + i * ROW_px;
+      return { top: y, bottom: y + ROW_px };
+    });
+    const draw = (first, slots = 20) => renderTable({
+      rows: Array.from({ length: slots }, (_, i) => makeRow({ timestampMs: START + (first + i) * SLOT })),
+      cfg: { stepSize_m: 15 }, targets: { table }, showKwh: false,
+    });
+    const rowAtTop = () => [...table.tBodies[0].rows].find((r) => r.getBoundingClientRect().bottom > 0).dataset.slot;
+    draw(0);
+    return { table, draw, rowAtTop };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  it('keeps the row at the top of the screen there when the rows above it are gone', () => {
+    const { table, draw, rowAtTop } = page(-150);
+    const before = rowAtTop();
+    expect(keepRowInPlace([undefined, table], () => { draw(2); return 'drawn'; })).toBe('drawn');
+    expect(rowAtTop()).toBe(before);
+    expect(window.scrollBy).toHaveBeenCalledWith(0, -2 * ROW_px);
+  });
+
+  it.each([
+    ['the same rows are drawn', -150, 0],
+    ['the row at the top is gone itself', -150, 12],
+    ['the table starts further down the screen', 300, 2],
+    ['the table is above the screen', -5000, 2],
+  ])('does not scroll when %s', (_name, top, first) => {
+    const { table, draw } = page(top);
+    keepRowInPlace([table], () => draw(first));
+    expect(window.scrollBy).not.toHaveBeenCalled();
   });
 });

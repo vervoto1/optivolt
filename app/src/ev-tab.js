@@ -357,7 +357,7 @@ function renderEvTable(evRows, tableEl, stepSize_m = 15, evSettings = {}) {
     const rowBg = isMidnight ? 'bg-slate-50/50 dark:bg-slate-800/30' : '';
 
     return `
-    <tr class="border-b border-slate-100/70 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/60 font-mono text-xs ${rowBg}${isDeparture ? ' ring-1 ring-inset ring-emerald-200 dark:ring-emerald-800/50' : ''}"${r.priceForecast ? ' style="opacity:0.6"' : ''}>
+    <tr data-slot="${r.timestampMs}" class="border-b border-slate-100/70 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/60 font-mono text-xs ${rowBg}${isDeparture ? ' ring-1 ring-inset ring-emerald-200 dark:ring-emerald-800/50' : ''}"${r.priceForecast ? ' style="opacity:0.6"' : ''}>
       <td class="px-2 py-1 text-left tabular-nums${isMidnight ? ' font-semibold text-slate-600 dark:text-slate-300' : ''}">${timeCell}</td>
       <td class="px-2 py-1 text-right">${costStr}</td>
       <td class="px-2 py-1 text-right">${modeHtml}</td>

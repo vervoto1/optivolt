@@ -3,6 +3,26 @@ import { escapeHtml, findEvTargetRow } from "./utils.js";
 import { fmtZonedDDMM, fmtZonedHHMM, fmtZonedWeekday, isZonedMidnight, spansMultipleDays } from "./time-zone.js";
 
 /**
+ * Run `draw`, which fills `tables` anew, without moving what the reader is
+ * looking at: the row at the top of the screen goes back to where it was, also
+ * when rows above it are gone because their time has passed. Returns what
+ * `draw` returns.
+ */
+export function keepRowInPlace(tables, draw) {
+  const topOf = (row) => row.getBoundingClientRect().top;
+  const kept = tables
+    .map((table) => [...(table?.rows ?? [])].find((row) => row.getBoundingClientRect().bottom > 0))
+    .find((row) => row?.dataset.slot && topOf(row) <= 0);
+  const table = kept?.closest("table");
+  const top = kept && topOf(kept);
+  const result = draw();
+  const row = table?.querySelector(`tr[data-slot="${kept.dataset.slot}"]`);
+  const moved_px = row ? topOf(row) - top : 0;
+  if (moved_px !== 0) window.scrollBy(0, moved_px);
+  return result;
+}
+
+/**
  * Render the results table and unit label.
  * Pure function: no global DOM lookups; only uses args.
  *
@@ -266,7 +286,7 @@ export function renderTable({ rows, cfg, targets, showKwh, showDess = false, reb
     const forecastCls = !isForecast(ri)
       ? ""
       : ` text-slate-500 dark:text-slate-400${isForecast(ri - 1) ? "" : " border-t-2 border-dashed border-t-slate-400 dark:border-t-slate-500"}`;
-    return `<tr class="border-b border-slate-100/70 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/60 ${rowBg}${isDeparture ? ' ring-1 ring-inset ring-emerald-200 dark:ring-emerald-800/50' : ''}${forecastCls}"${isForecast(ri) ? " data-forecast" : ""}>${tds}</tr>`;
+    return `<tr data-slot="${r.timestampMs}" class="border-b border-slate-100/70 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/60 ${rowBg}${isDeparture ? ' ring-1 ring-inset ring-emerald-200 dark:ring-emerald-800/50' : ''}${forecastCls}"${isForecast(ri) ? " data-forecast" : ""}>${tds}</tr>`;
   }).join("")}
     </tbody>`;
 
