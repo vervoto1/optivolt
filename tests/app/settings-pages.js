@@ -18,6 +18,17 @@ import defaultPredictionConfig from '../../api/defaults/default-prediction-confi
 export const pageHtml = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../app/index.html'), 'utf8')
   .replace(/^<!doctype html>/i, '');
 
+/** Numbers between 0 and 1, the same for each run with this seed. */
+export function random(seed) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 const isBlock = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** What POST /settings stores; throws like the server. */

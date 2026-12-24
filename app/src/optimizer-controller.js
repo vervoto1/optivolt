@@ -11,7 +11,7 @@ import { showSaveStatus } from "./save-status.js";
 import { serverNowMs } from "./server-clock.js";
 import { fetchLastPlan, fetchPlanStatus, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
-import { isBlock, mayBeStored } from "./form-save.js";
+import { isBlock, isSameField, mayBeStored } from "./form-save.js";
 import {
   hydrateSettingsKeys,
   isCvThresholdHalfTyped,
@@ -37,6 +37,18 @@ const MAX_PLAN_AHEAD_MS = 60_000;
 function messageNamesSetting(message, key) {
   return typeof message === "string"
     && (message === key || [" ", ".", "["].some((sep) => message.startsWith(key + sep)));
+}
+
+// Blocks with a switch that turns a function off. A refused number must not hold that switch back,
+// so the rest of these blocks is saved without it.
+const SAVED_WITHOUT_REFUSED_FIELD = ["batteryBalanceControl", "batteryChargeControl"];
+
+// The one of these `changed` fields that is refused, if it is in such a block and `message` leaves no
+// doubt. A wrong order names two thresholds: when both were changed, either can be the wrong one.
+function refusedField(message, changed) {
+  const names = message.split(/[^\w.]+/);
+  const [field, ...more] = changed.filter((name) => name.includes(".") && names.includes(name));
+  return field && more.length === 0 && SAVED_WITHOUT_REFUSED_FIELD.includes(field.split(".")[0]) ? field : null;
 }
 
 function hasOwn(obj, key) {
@@ -529,7 +541,8 @@ export function createOptimizerController({ els, services = {} }) {
   // rehydrated from the stored settings in the response so server-side
   // normalisation (rounding, clamps) shows. A key the server rejects stays
   // edited, so the next save sends it again; the rest of the patch is still
-  // saved (see saveKeys). Never rejects.
+  // saved (see saveKeys). The same goes for a single refused field of a block
+  // that is saved without it. Never rejects.
   async function saveDirtySettings() {
     try {
       return await sendDirtySettings();
@@ -556,12 +569,14 @@ export function createOptimizerController({ els, services = {} }) {
     if (keys.length === 0) return null;
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
-    const { saved, failures, stored, refusedOver } = await saveKeys(keys, form, fields);
+    const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields);
 
     for (const key of saved) {
-      for (const field of fields.get(key)) pendingRefill.delete(field);
-      shownValues(els).remember(form, fields.get(key));
-      if (dirtyKeys.get(key) === generations.get(key)) dirtyKeys.delete(key); // else edited again meanwhile
+      const sent = fields.get(key).filter((field) => !refusedFields.has(field));
+      for (const field of sent) pendingRefill.delete(field);
+      shownValues(els).remember(form, sent);
+      const editedMeanwhile = dirtyKeys.get(key) !== generations.get(key);
+      if (!editedMeanwhile && sent.length === fields.get(key).length) dirtyKeys.delete(key);
     }
     if (stored) rehydrateFromServer(stored, saved);
     // The refusal can be about a value from elsewhere that this form doesn't show yet.
@@ -586,19 +601,34 @@ export function createOptimizerController({ els, services = {} }) {
   // the rest is sent again; when it names none, each key is sent on its own.
   // So one invalid field (a cleared efficiency, or a min SoC typed above the
   // max) cannot hold back a safety switch such as "Write to Victron" saved
-  // with it. Network and server errors keep everything for the next save.
+  // with it. Within some blocks the same goes for a single field (see
+  // refusedField). Network and server errors keep everything for the next save.
   async function saveKeys(keys, form, fields) {
-    const result = { saved: [], failures: [], stored: null, refusedOver: new Map() };
+    const result = { saved: [], failures: [], stored: null, refusedOver: new Map(), refusedFields: new Set() };
+    const changedOf = (key) => fields.get(key).filter((field) => !result.refusedFields.has(field));
     const attempt = async (list) => {
       const patch = {};
       for (const key of list) patch[key] = form[key];
-      const changed = list.flatMap((key) => fields.get(key));
+      const changed = list.flatMap(changedOf);
       try {
         const response = await (list.some((key) => isBlock(form[key])) ? deps.saveConfig(patch, changed) : deps.saveConfig(patch));
         result.saved.push(...list);
+        for (const key of list) result.refusedOver.delete(key); // read before this save
         if (response?.settings && typeof response.settings === "object") result.stored = response.settings;
       } catch (error) {
         const message = error?.message ?? String(error);
+        // A field that is stored as it is here can't be the wrong one.
+        const suspects = changed.filter((field) => !error?.stored || !isSameField(form, error.stored, field));
+        const refused = error?.status === 400 ? refusedField(message, suspects) : null;
+        if (refused) {
+          console.error("Failed to persist settings", error);
+          result.failures.push({ message });
+          result.refusedFields.add(refused);
+          if (error.stored) result.refusedOver.set(refused.split(".")[0], error.stored);
+          const rest = list.filter((key) => changedOf(key).length > 0);
+          if (rest.length > 0) await attempt(rest);
+          return;
+        }
         if (error?.status !== 400 || list.length === 1) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: list, message });

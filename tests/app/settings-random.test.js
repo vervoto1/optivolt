@@ -5,22 +5,11 @@
 // last change that somebody made and that was saved wins.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { snapshotUI } from '../../app/src/state.js';
-import { blockFieldsOfPage, fakeServer, openPage, pageHtml } from './settings-pages.js';
+import { blockFieldsOfPage, fakeServer, openPage, pageHtml, random } from './settings-pages.js';
 
 const REFUSED = { control: 'bccReduce', key: 'batteryChargeControl', name: 'reduceVoltage', value: '35' };
 const SCALARS = ['idleDrain:idleDrain_W', 'pchg:maxChargePower_W', 'evMaxPrice:evMaxPrice_cents_per_kWh', 'bwear:batteryCost_cent_per_kWh']
   .map((pair) => pair.split(':')).map(([control, key]) => ({ control, key, values: ['11', '12', '13'], stored: [11, 12, 13] }));
-
-/** Numbers between 0 and 1, the same for each run with this seed. */
-function random(seed) {
-  let a = seed;
-  return () => {
-    a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 const at = (config, { key, name }) => (name ? config[key][name] : config[key]);
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -131,8 +120,8 @@ async function run(seed, steps, services) {
 
     const fault = pick(['none', 'none', 'none', 'read lost', 'lost', 'unheard', 'late read', 'late']);
     const shows = snapshotUI(page.els);
-    // One wrong field holds back its own block, and nothing else.
-    const sent = new Map([...page.changes].filter(([id]) => !(page.refused && id.startsWith(`${REFUSED.key}.`))));
+    // One wrong field holds back itself, and nothing else.
+    const sent = new Map([...page.changes].filter(([id]) => !(page.refused && id === idOf(REFUSED))));
     const hasBlock = [...page.changes.keys()].some((id) => id.includes('.'));
     let release = () => {};
     const gate = new Promise((resolve) => { release = resolve; });
