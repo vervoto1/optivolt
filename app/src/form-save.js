@@ -91,6 +91,7 @@ export function createShownValues(controlsOf) {
   const stored = new Map(); // what the server last said, per field
   // Fields of which that may be old: a save got no answer, or the settings could not be read.
   const unsure = new Set();
+  let underWay = []; // the fields of a save that has no answer yet
   const isEmptied = (field) => controlsOf(field).some(isEmptyNumber);
   /** The fields of `config`, as read from the form now, that a person changed. Unknown counts as changed. */
   const changed = (config) => fieldsOf(config)
@@ -99,7 +100,11 @@ export function createShownValues(controlsOf) {
     changed,
     isEmptied,
     /** Whether `field` was emptied and the page can't know what to put back: only the server can tell. */
-    isLost: (field) => isEmptied(field) && unsure.has(field),
+    isLost: (field) => isEmptied(field) && (unsure.has(field) || underWay.includes(field)),
+    /** A save of `fields` starts, or has ended (none). Only one runs at a time. */
+    saving(fields) {
+      underWay = fields;
+    },
     /** What is stored in `field`, as far as the page has heard. */
     storedValue: (field) => stored.get(field),
     /** The server says that `settings` are stored. Empty settings: they could not be read. */
@@ -228,11 +233,14 @@ export function createFormSave({ controls, read, fill, send, edited = () => true
     // An emptied number is nothing to save, unless only the server can tell what to put back.
     if (justEmptied && changed.length === 0 && !all.some(shown.isLost)) return;
     let stored;
+    shown.saving(changed);
     try {
       stored = await send(form, changed, ready);
     } catch (error) {
       if (mayBeStored(error)) shown.forget(changed);
       throw error;
+    } finally {
+      shown.saving([]);
     }
     shown.hear(form, changed);
     shown.remember(form, changed);

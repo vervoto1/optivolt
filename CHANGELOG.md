@@ -10,7 +10,7 @@
 **Page**
 
 - **An emptied number field no longer stores a number.** Edits are saved by themselves, and an empty field was read as 0 or as a fixed default. If you emptied a field and thought for a moment before typing the new number, the wrong one was stored, and a plan could be made with it: a battery of 1 Wh, a charge power of 0 W, a minimum SoC of 0 %. Emptying the current levels of the charge limiter stored the default levels.
-  - An empty number field, or an empty list of current levels, is no change now. Nothing is saved or calculated for it, and the stored number comes back when you leave the field. This holds on every tab, also for the pinned copies in the quick settings. Recompute, the charts and Calibrate go on with the stored number.
+  - An empty number field, or an empty list of current levels, is no change now. Nothing is saved or calculated for it, and the stored number comes back when you leave the field. If a number you had typed there is still being saved, it comes back when that is done. This holds on every tab, also for the pinned copies in the quick settings. Recompute, the charts and Calibrate go on with the stored number.
   - If you want 0, type 0. All other numbers are read, limited and refused as before.
   - Emptying a field also takes back a number that was refused: the message goes away.
   - Fields where empty means something keep that meaning, such as a "ready by" time, an entity or a notify service. The four CV threshold fields work as before too: empty one of the two numbers, and that threshold is removed.

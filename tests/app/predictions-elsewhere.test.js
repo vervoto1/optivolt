@@ -616,6 +616,37 @@ describe('an emptied number field', () => {
     expect(bar()).toBe('');
   });
 
+  describe.each([
+    ['pred-pv-history', '30', '14', () => server.prediction.pvConfig.historyDays],
+    ['pred-active-lookback', '8', '4', () => server.prediction.historicalPredictor.lookbackWeeks], // sent only when it was chosen here
+    ['adaptive-min-days', '9', '7', () => server.settings.adaptiveLearning.minDataDays],
+    ['autosel-window-days', '21', '28', () => server.settings.predictionAutoSelect.windowDays],
+  ])('%s emptied and left while its save is under way', (id, value, old, number) => {
+    it.each([['is late', value], ['is lost', value], ['never came because the save got lost', old]])('and the answer %s: shows %s, which is stored', async (what, shows) => {
+      await open();
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const answer = { 'is lost': 'unheard', 'never came because the save got lost': 'lost' }[what] ?? { late: gate };
+      server.on = ({ method }) => (method === 'POST' ? gate.then(() => answer) : undefined);
+      focus(id);
+      type(id, value);
+      await saved();
+      type(id, '');
+      await leave(id);
+      expect($(id).value).toBe(''); // it can't tell yet
+      await saved();
+      server.on = () => undefined;
+      release();
+      await vi.runAllTimersAsync();
+      expect([$(id).value, String(number())]).toEqual([shows, shows]);
+      // And an older number does not go along with a later change.
+      const [neighbour, other] = NEIGHBOURS[id.split('-')[0]];
+      type(neighbour, other);
+      await saved();
+      expect([$(id).value, String(number())]).toEqual([shows, shows]);
+    });
+  });
+
   it('ends a number that was refused', async () => {
     await open();
     focus('pred-temp-bins');

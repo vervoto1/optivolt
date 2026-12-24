@@ -256,6 +256,55 @@ describe('an emptied field and the rest of the page', () => {
     },
   );
 
+  describe('emptied and left while its save is under way', () => {
+    /** Types `value`, and empties and leaves the field before the answer, which is `answer` ('lost', 'unheard' or as usual). */
+    async function emptyMeanwhile(name, value, answer, meanwhile = () => {}) {
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      server.on = ({ method }) => (method === 'POST' ? (answer ? gate.then(() => answer) : { late: gate }) : undefined);
+      focus(page.els[name]);
+      page.edit(name, value);
+      const first = page.save();
+      await vi.waitFor(() => expect(server.posts()).toHaveLength(1));
+      page.edit(name, '');
+      await leave(page.els[name]);
+      const shown = page.els[name].value;
+      meanwhile();
+      const second = page.save();
+      server.on = () => undefined;
+      release();
+      await Promise.all([first, second]);
+      return shown;
+    }
+    const FIELDS = [['idleDrain', '61', '51', () => server.settings.idleDrain_W], ['bccStabilization', '61', '31', () => server.settings.batteryChargeControl.stabilizationSeconds]];
+
+    it.each(FIELDS)('%s: shows what that save stored, and nothing in between', async (name, value, _old, stored) => {
+      expect(await emptyMeanwhile(name, value)).toBe('');
+      expect([page.els[name].value, String(stored())]).toEqual([value, value]);
+      expect([server.posts().length, page.bar()]).toEqual([1, '']);
+    });
+
+    it('a change of the same group does not take the older number along', async () => {
+      await emptyMeanwhile('bccStabilization', '61', undefined, () => page.edit('bccDryRun', true));
+      expect(server.posts().map(({ batteryChargeControl: sent }) => [sent.stabilizationSeconds, sent.dryRun])).toEqual([[61, false], [61, true]]);
+      expect(server.settings.batteryChargeControl).toEqual({ ...HOUSE.batteryChargeControl, stabilizationSeconds: 61, dryRun: true });
+      expect([page.els.bccStabilization.value, page.bar()]).toEqual(['61', '']);
+    });
+
+    it.each(FIELDS.flatMap((field) => [['unheard', field[1], ...field], ['lost', field[2], ...field]]))(
+      'and the answer is %s: shows %s, which is stored', async (answer, shows, name, value, _old, stored) => {
+        expect(await emptyMeanwhile(name, value, answer)).toBe('');
+        expect([page.els[name].value, String(stored()), page.bar()]).toEqual([shows, shows, '']);
+        expect(server.posts()).toHaveLength(1);
+      },
+    );
+
+    it.each([['maxsoc', '5', '88'], ['bccReduce', '35', '3.51']])('and %s is refused: the stored number, and no message', async (name, value, old) => {
+      expect(await emptyMeanwhile(name, value)).toBe('');
+      expect([page.els[name].value, page.bar()]).toEqual([old, '']);
+    });
+  });
+
   it('shows the newest number the page has heard of', async () => {
     server.elsewhere('batteryChargeControl', { reduceVoltage: 3.55 });
     server.elsewhere('idleDrain_W', 77);

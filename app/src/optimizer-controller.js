@@ -612,7 +612,9 @@ export function createOptimizerController({ els, services = {} }) {
     }
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
-    const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields);
+    shown.saving(keys.flatMap((key) => fields.get(key)));
+    const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields)
+      .finally(() => shown.saving([]));
 
     for (const key of saved) {
       const sent = fields.get(key).filter((field) => !refusedFields.has(field));
