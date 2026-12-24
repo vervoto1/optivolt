@@ -13,7 +13,7 @@ Browser modules providing UI logic, state management, charting, predictions, and
 |------|-------------|
 | `charts.js` | Chart.js rendering: power flows (stacked bar), SoC (line), prices (stepped), load/PV. Exports `SOLUTION_COLORS` |
 | `state.js` | UI-state binding: `snapshotUI()` captures form to config; `hydrateUI()` populates form; summary panel updates |
-| `form-save.js` | Saves only what was changed on this page: remembers per field what a form showed when it was last filled, and puts the changed fields into the block as the server has it now (used by `config-store.js`, `optimizer-controller.js` and the forms on the Predictions tab) |
+| `form-save.js` | Saves only what was changed on this page: remembers per field what a form showed when it was last filled, and puts the changed fields into the block as the server has it now. Also the one rule for emptied number fields: never a change, and `textOf()` gives the stored number instead (used by `config-store.js`, `optimizer-controller.js` and the forms on the Predictions tab) |
 | `optimizer-controller.js` | Runs a solve, saves edited settings, draws a plan (`renderPlanResult()`), and follows the server's plans on an open page (`followServerPlans()`, read-only) |
 | `table.js` | Schedule table with color-coded flows, DESS mappings, time formatting. Uses `SOLUTION_COLORS`. `keepRowInPlace()` keeps the scroll position over a redraw |
 | `predictions.js` | Predictions tab: load/PV forecasting, config management, accuracy charts |
