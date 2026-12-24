@@ -405,6 +405,22 @@ function openTooltip(chart, index) {
   chart.tooltip.setActiveElements(points.map((meta) => ({ datasetIndex: meta.index, index })), { x: 0, y: 0 });
 }
 
+// The labels of the series switched off in the legend, per canvas and for as
+// long as the page is open: a plan without such a series must not bring it back.
+const hiddenSeries = new WeakMap();
+
+function hiddenSeriesOf(canvas) {
+  const hidden = hiddenSeries.get(canvas) ?? new Set();
+  hiddenSeries.set(canvas, hidden);
+  const chart = canvas._chart;
+  if (chart?.getSortedVisibleDatasetMetas) {
+    const { datasets } = chart.data;
+    for (const { label } of datasets) hidden.delete(label);
+    datasets.forEach(({ label }, i) => { if (!chart.isDatasetVisible(i)) hidden.add(label); });
+  }
+  return hidden;
+}
+
 /**
  * Handles the destruction of old chart instances and creation of new ones.
  * What the reader did to the old one stays: series switched off in the legend
@@ -413,9 +429,7 @@ function openTooltip(chart, index) {
 export function renderChart(canvas, config) {
   const old = canvas._chart;
   const openIndex = crosshairTimestamps({ config })?.indexOf(closeTooltip(old)) ?? -1;
-  const hidden = new Set(old?.getSortedVisibleDatasetMetas
-    ? old.data.datasets.filter((_, i) => !old.isDatasetVisible(i)).map((dataset) => dataset.label)
-    : []);
+  const hidden = hiddenSeriesOf(canvas);
   if (old) {
     chartRegistry.delete(old);
     old.destroy();

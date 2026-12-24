@@ -90,6 +90,36 @@ describe('redrawing a chart', () => {
     expect(visible(canvas._chart)).toEqual([first, second]);
   });
 
+  it('remembers a series that was switched off while there are plans without it', () => {
+    const sunny = rows(0, 10).map((r) => ({ ...r, pv2g: 800 }));
+    drawFlowsBarStackSigned(canvas, sunny);
+    const all = visible(canvas._chart);
+    expect(all).toContain('Solar → Grid');
+    canvas._chart.hide(canvas._chart.data.datasets.findIndex((d) => d.label === 'Solar → Grid'));
+
+    for (const plan of [rows(1, 10), rows(2, 10), sunny]) drawFlowsBarStackSigned(canvas, plan);
+    expect(canvas._chart.data.datasets.map((d) => d.label)).toEqual(all);
+    expect(visible(canvas._chart)).toEqual(all.filter((label) => label !== 'Solar → Grid'));
+
+    // Switched on again: that is remembered too.
+    canvas._chart.show(canvas._chart.data.datasets.findIndex((d) => d.label === 'Solar → Grid'));
+    for (const plan of [rows(1, 10), sunny]) drawFlowsBarStackSigned(canvas, plan);
+    expect(visible(canvas._chart)).toEqual(all);
+  });
+
+  it('remembers it per chart', () => {
+    drawPricesStepLines(canvas, rows(0, 10));
+    canvas._chart.hide(0);
+    drawPricesStepLines(canvas, rows(1, 10));
+    expect(visible(canvas._chart)).toHaveLength(1);
+    canvas._chart.destroy();
+
+    document.body.innerHTML = '<div><canvas width="600" height="200"></canvas></div>';
+    canvas = document.querySelector('canvas');
+    drawPricesStepLines(canvas, rows(0, 10));
+    expect(visible(canvas._chart)).toHaveLength(2);
+  });
+
   it('closes the box of the "i" at a negative sell price with the chart it belongs to', () => {
     const box = () => document.querySelector('.ov-icon-tt');
     const moveOverIcon = () => {
