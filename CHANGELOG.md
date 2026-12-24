@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.95 - 2026-12-24
+
+**After the update**
+
+- **Reload every open OptiVolt page once,** also on a wall panel. A page that was opened before the update still runs the old code. After that it is no longer needed for a new plan.
+- **Nothing to set.** If `planAlarmNotifyService` is set, your phone also gets the new message about the car.
+
+**Car**
+
+- **You get a message when the car keeps refusing to start.** OptiVolt tries a start that fails again after 1, 3, 7 and 12 minutes and then every 5 minutes, for as long as the plan wants to charge. Until now nobody was told when none of them worked. After six failed tries in a row, about 18 minutes, there is now one notification in Home Assistant and one phone message if a notify service is set. It says since when, how often OptiVolt tried, the level and the target, and what you can do.
+  - **OptiVolt goes on trying exactly as before.** The commands to the car and their times have not changed, so the car isn't woken more often.
+  - **No message for a car that had just fallen asleep.** Home Assistant then refuses every start until it looks at the car again, up to ten minutes later. The try at 12 minutes works, or the one after it when the car is slow to wake.
+  - A start that Home Assistant did not answer in time counts only after 12 minutes, because it can still show until then. If Home Assistant answers none of them, the message comes after about half an hour.
+  - The tries are counted across planned blocks, so a block in short pieces doesn't hide the problem. The count starts again when the car charges, is unplugged or is full, and also after a restart or when you save a setting.
+  - One phone message per problem, also when the next block is refused too or OptiVolt restarts. After a restart only the notification in Home Assistant is put up again. The notification goes away when the car charges, is unplugged or is full, or when you pause or switch off the charger control. No message for a car within 2 % of its target.
+
+**Page**
+
+- **An open page shows the new plan by itself.** The server makes a plan every few minutes, but a page that stayed open (a wall panel, a phone, a tab in Home Assistant) went on showing the plan of when it was opened, with "Plan loaded (just now)" in green. A visible page now looks for a new plan every minute, and at once when you come back to it. Table, charts, summary, warnings, rebalancing and the car are drawn as when the page opens. A hidden page doesn't look.
+  - While there is no new plan, the server answers with an empty "not changed" instead of 300 kB.
+  - This only shows. It never starts a calculation, never writes to the inverter and never saves a setting.
+- **The age of the plan counts on,** also when the server can't be reached, and turns amber when the plan is older than two planning intervals (10 minutes if you plan every 5). It follows the server's clock, so a tablet with a wrong clock shows the right age.
+- **What you are doing on the page stays as it is when a new plan arrives:** what you type, changes that are not saved yet, an open list, the scroll position (also when the first rows of the table have passed), series you switched off in a chart, and an open tooltip, which then shows the new values. While you have text of the plan selected, the page waits with the new plan.
+- **An error stays on the status line until its reason is gone:** "Settings not saved" until the settings are saved, the error of a calculation until a plan made after it, and a VRM error until the next refresh from VRM that works.
+- **The switch for battery rebalancing follows the server.** When a rebalance has ended, an open page no longer shows it as on.
+
+**Multi-day horizon**
+
+- **The solar forecast is no longer cut short when Open-Meteo is busy for a moment.** At whole quarters of an hour Open-Meteo often answers "503" for a few seconds. When that hit the request for the extra days, the plan had only 4 to 100 quarters of the multi-day part instead of 288, until the next plan. It happened 19 times in one day.
+  - That request is now tried twice more, after 1 and 2 seconds. A plan never waits longer for it than before: 15 seconds, also when Open-Meteo doesn't answer at all.
+  - If it still fails, the last good answer for the same place is used, for up to 6 hours. The log says so and how old it is. It is kept in memory only, so not over a restart.
+  - One plan asks Open-Meteo at most 11 times for the solar forecast, instead of 9. Normally it is 3, as before. With the multi-day horizon off nothing changes.
+
 ## 0.7.94 - 2026-12-23
 
 **After the update**
