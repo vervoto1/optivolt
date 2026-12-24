@@ -52,6 +52,7 @@ function setupController() {
     drawPricesStepLines: vi.fn(),
     drawSocChart: vi.fn(),
     fetchLastPlan: vi.fn(),
+    fetchPlanStatus: vi.fn().mockResolvedValue({ lastPlanAtMs: null }),
     renderTable: vi.fn(),
     requestRemoteSolve: vi.fn().mockResolvedValue({
       evReadyBy: '2026-05-02T07:00:00.000Z',
@@ -969,6 +970,55 @@ describe('optimizer controller — an open page follows the server', () => {
     services.fetchLastPlan.mockResolvedValue(plan(NOW + 3 * MINUTE + 1));
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(status(els)).toEqual(['Plan loaded (1 min ago)', 'emerald']);
+  });
+
+  it('drops an answer about sending that its own solve has overtaken', async () => {
+    const { controller, els, services } = await openPage({}, { pushToVictron: checkbox(true) });
+    services.fetchLastPlan.mockRejectedValue(new Error('304'));
+    services.requestRemoteSolve.mockRejectedValue(new Error('not sent'));
+    await controller.onRun();
+    let answer;
+    services.fetchPlanStatus.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(services.fetchPlanStatus).toHaveBeenCalledExactlyOnceWith({ signal: expect.any(AbortSignal) });
+    expect(status(els)).toEqual(['Error: not sent', 'red']);
+
+    const run = controller.onRun();
+    expect(services.fetchPlanStatus.mock.lastCall[0].signal.aborted).toBe(true);
+    await run; // failed again
+    answer({ lastPlanAtMs: Date.now() + 1 });
+    await settle();
+    expect(status(els)).toEqual(['Error: not sent', 'red']);
+  });
+
+  it('keeps naming settings that are not saved after the plan of a failed solve was sent', async () => {
+    const { controller, els, services } = await openPage({}, { pushToVictron: checkbox(true) });
+    services.fetchLastPlan.mockRejectedValue(new Error('304'));
+    services.saveConfig.mockRejectedValue(new Error('disk full'));
+    services.requestRemoteSolve.mockRejectedValue(new Error('not sent'));
+    controller.markSettingsDirty('tableShowKwh');
+    await controller.onRun();
+    services.fetchPlanStatus.mockResolvedValue({ lastPlanAtMs: NOW + 1 });
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(services.fetchPlanStatus).toHaveBeenCalledTimes(1);
+    expect(status(els)).toEqual(['Error: not sent (settings not saved: disk full)', 'red']);
+
+    services.saveConfig.mockResolvedValue(undefined);
+    await controller.persistConfig();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(status(els)).toEqual(['Plan loaded (3 min ago)', 'emerald']);
+  });
+
+  it('no longer names the settings once they are saved, while the plan of the failed solve is still not sent', async () => {
+    const { controller, els, services } = await openPage({}, { pushToVictron: checkbox(true) });
+    services.saveConfig.mockRejectedValueOnce(new Error('disk full'));
+    services.requestRemoteSolve.mockRejectedValue(new Error('not sent'));
+    controller.markSettingsDirty('tableShowKwh');
+    await controller.onRun();
+    expect(status(els)).toEqual(['Error: not sent (settings not saved: disk full)', 'red']);
+    await controller.persistConfig();
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(status(els)).toEqual(['Error: not sent', 'red']);
   });
 
   it('leaves the message of another part of the page alone until that part lets go', async () => {

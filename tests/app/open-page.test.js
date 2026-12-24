@@ -42,10 +42,12 @@ function makePlan({ soc = 40, computedAtMs = NOW, slots = 8, ...rest } = {}) {
 }
 
 const json = (body, status = 200, headers = {}) =>
-  new Response(status === 304 ? null : JSON.stringify(body), { status, headers: { Date: new Date().toUTCString(), ...headers } });
+  new Response(status === 304 ? null : JSON.stringify(body), { status, headers: { Date: new Date(serverNow()).toUTCString(), ...headers } });
 
 let server;
 let listeners;
+/** The clock of the server; that of the browser is Date.now(). */
+const serverNow = () => Date.now() + server.clockAheadMs;
 
 function handleRequest(url, { method = 'GET', headers = {}, body } = {}) {
   const path = url.replace(/^\./, '');
@@ -60,6 +62,7 @@ function handleRequest(url, { method = 'GET', headers = {}, body } = {}) {
   if (path === '/timezone') return Promise.resolve(json({ timeZone: 'Europe/Amsterdam' }));
   if (path === '/calculate') return server.solve();
   if (path === '/vrm/refresh-settings') return server.vrm();
+  if (path === '/status') return Promise.resolve(server.status());
   if (path === '/calculate/last') {
     if (server.answer) return Promise.resolve(server.answer());
     const etag = `W/"${server.plan.computedAtMs}-${server.plan.evPreview?.computedAtMs}"`;
@@ -69,7 +72,8 @@ function handleRequest(url, { method = 'GET', headers = {}, body } = {}) {
 }
 
 const $ = (selector) => document.querySelector(selector);
-const plansAsked = () => server.requests.filter((r) => r === 'GET /calculate/last').length;
+const asked = (request) => server.requests.filter((r) => r === request).length;
+const plansAsked = () => asked('GET /calculate/last');
 const posts = () => server.requests.filter((r) => !r.startsWith('GET '));
 const pass = (ms) => vi.advanceTimersByTimeAsync(ms);
 const statusColor = () => /emerald|amber|red/.exec($('#status').className)?.[0];
@@ -118,6 +122,8 @@ beforeEach(() => {
   }
   server = {
     requests: [],
+    clockAheadMs: 0,
+    status: () => json({ watching: true, lastPlanAtMs: null, lastError: null }),
     settings: { stepSize_m: 15, batteryCapacity_Wh: 35000, autoCalculate: { enabled: true, intervalMinutes: 5 } },
     plan: makePlan(),
     solve: () => Promise.resolve(json(server.plan)),
@@ -296,6 +302,115 @@ describe('an open page', () => {
     expect($('#status').textContent).toBe('System settings saved from VRM.');
     await pass(MINUTE);
     expect($('#status').textContent).toBe('Plan loaded (3 min ago)');
+  });
+
+  describe('after a calculation that had to send its plan to the inverter and failed', () => {
+    const FAILED = ['Error: Failed to calculate plan', 'red'];
+    const shown = () => [$('#status').textContent, statusColor()];
+    let failedAtMs;
+
+    /** The server plans by itself; `lastPlanAtMs`: when a plan last reached the inverter. */
+    const serverPlans = (soc, lastPlanAtMs) => {
+      server.plan = makePlan({ soc, computedAtMs: serverNow() });
+      server.status = () => json({
+        watching: true, lastPlanAtMs, lastError: { atMs: serverNow(), stage: 'write', message: 'it cannot be reached on the network' },
+      });
+    };
+
+    async function failToSend() {
+      await openPage();
+      $('#push-to-victron').checked = true;
+      server.solve = () => Promise.resolve(json({ error: 'Failed to calculate plan' }, 500));
+      $('#run').click();
+      await pass(1000);
+      failedAtMs = serverNow();
+      expect(shown()).toEqual(FAILED);
+      server.requests = [];
+    }
+
+    it('keeps the error while the plans of the server can not be sent either, until one has reached the inverter', async () => {
+      await failToSend();
+      for (let i = 1; i <= 3; i++) {
+        serverPlans(50 + i, i === 1 ? null : NOW - 5 * MINUTE); // never, or before the failure
+        await pass(5 * MINUTE);
+        expect($('#plan-soc-now').textContent).toBe(String(50 + i));
+        expect(shown()).toEqual(FAILED);
+      }
+      // Asked with the check for a plan, and not by a hidden page.
+      expect([asked('GET /status'), plansAsked()]).toEqual([15, 15]);
+      setHidden(true);
+      await pass(10 * MINUTE);
+      expect(asked('GET /status')).toBe(15);
+
+      serverPlans(60, serverNow());
+      setHidden(false);
+      await pass(1000);
+      expect(shown()).toEqual(['Plan loaded (just now)', 'emerald']);
+      await pass(5 * MINUTE);
+      expect([asked('GET /status'), plansAsked()]).toEqual([16, 21]);
+      expect(posts()).toEqual([]);
+    });
+
+    it('lets go when the plan it already shows has reached the inverter a moment later', async () => {
+      await failToSend();
+      serverPlans(50, null);
+      await pass(MINUTE);
+      expect(shown()).toEqual(FAILED);
+      server.status = () => json({ lastPlanAtMs: failedAtMs + 1 });
+      await pass(MINUTE); // no new plan: an empty 304
+      expect(shown()).toEqual(['Plan loaded (2 min ago)', 'emerald']);
+    });
+
+    it.each([
+      ['fails', () => json({ error: 'Internal error' }, 500)],
+      ['is not there', () => json({ error: 'Not found' }, 404)],
+      ['is the login page of Home Assistant', () => new Response('<!doctype html><title>Home Assistant</title>', { status: 200 })],
+      ['is empty', () => new Response('', { status: 200 })],
+      ['says nothing', () => json({})],
+    ])('keeps the error when GET /status %s', async (_name, answer) => {
+      await failToSend();
+      serverPlans(50, null);
+      server.status = answer;
+      await pass(3 * MINUTE);
+      expect($('#plan-soc-now').textContent).toBe('50');
+      expect(asked('GET /status')).toBe(3);
+      expect(shown()).toEqual(FAILED);
+    });
+
+    it('lets go when a calculation of this page succeeds', async () => {
+      await failToSend();
+      server.solve = () => { serverPlans(55, null); return Promise.resolve(json(server.plan)); };
+      $('#push-to-victron').checked = false;
+      $('#run').click();
+      await pass(1000);
+      expect(shown()).toEqual(['Plan updated', 'emerald']);
+      await pass(2 * MINUTE);
+      expect(shown()).toEqual(['Plan updated (2 min ago)', 'emerald']);
+      expect(asked('GET /status')).toBe(0);
+    });
+
+    it('comes back when another message had taken its place', async () => {
+      await failToSend();
+      server.vrm = () => Promise.resolve(json({ settings: server.settings }));
+      $('#vrm-fetch-settings').click();
+      await pass(1000);
+      expect($('#status').textContent).toBe('System settings saved from VRM.');
+      serverPlans(50, null);
+      await pass(2 * MINUTE);
+      expect(shown()).toEqual(FAILED);
+    });
+  });
+
+  it('does not ask GET /status for the error of a calculation that had nothing to send', async () => {
+    await openPage();
+    server.solve = () => Promise.resolve(json({ error: 'Solver returned Infeasible' }, 502));
+    $('#run').click();
+    await pass(MINUTE);
+    expect(statusColor()).toBe('red');
+    server.plan = makePlan({ soc: 50, computedAtMs: Date.now() });
+    await pass(MINUTE);
+    expect([$('#status').textContent, statusColor()]).toEqual(['Plan loaded (1 min ago)', 'emerald']);
+    expect(asked('GET /status')).toBe(0);
   });
 
   it('does not pile up timers, listeners or charts over a day of new plans', async () => {

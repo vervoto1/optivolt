@@ -9,7 +9,7 @@ import { debounce, effectiveTargetSoc } from "./utils.js";
 import { saveConfig } from "./config-store.js";
 import { showSaveStatus } from "./save-status.js";
 import { serverNowMs } from "./server-clock.js";
-import { fetchLastPlan, requestRemoteSolve } from "./api/api.js";
+import { fetchLastPlan, fetchPlanStatus, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
 import {
   hydrateSettingsKeys,
@@ -42,6 +42,7 @@ export function createOptimizerController({ els, services = {} }) {
     drawPricesStepLines,
     drawSocChart,
     fetchLastPlan,
+    fetchPlanStatus,
     renderTable,
     requestRemoteSolve,
     saveConfig,
@@ -73,6 +74,10 @@ export function createOptimizerController({ els, services = {} }) {
   // replace: tells whether the reason for it is still there.
   let statusHeld = null;
   let settingsNotSaved = false; // the last save was refused or failed
+  // The error of a run of this page that had to send its plan to the inverter,
+  // { message, atMs }, until a plan has reached the inverter after it or a run
+  // of this page succeeds.
+  let unsentError = null;
   // Settings keys the user edited in this tab and that no successful save
   // has carried yet, each with the generation of its latest edit. A save
   // sends the form's current value for exactly these keys, whatever value the
@@ -119,6 +124,7 @@ export function createOptimizerController({ els, services = {} }) {
     }
 
     let settingsError = null;
+    let writeToVictron = false;
     try {
       // A rejected save (e.g. a 400 for a blank efficiency field) does not
       // stop the solve, which then runs on the settings already stored. The
@@ -127,9 +133,10 @@ export function createOptimizerController({ els, services = {} }) {
       settingsError = await savePendingConfig();
 
       const updateData = !!els.updateDataBeforeRun?.checked;
-      const writeToVictron = !!els.pushToVictron?.checked;
+      writeToVictron = !!els.pushToVictron?.checked;
       const rebalanceSavesAtSolve = saveStarts.get("rebalanceEnabled") ?? 0;
       const result = await deps.requestRemoteSolve({ updateData, writeToVictron });
+      unsentError = null;
       syncRebalanceFromPlan(result?.summary?.rebalanceStatus, rebalanceSavesAtSolve);
 
       // The plan is solved (and, if asked, already written) by now: a panel
@@ -145,13 +152,15 @@ export function createOptimizerController({ els, services = {} }) {
       if (settingsError != null) showSettingsNotSaved(settingsError);
     } catch (err) {
       console.error(err);
-      // Stays until a plan made after this moment shows that solving works again.
       const failedAtMs = serverNowMs();
-      holdStatus(() => settingsNotSaved || planComputedAtMs <= failedAtMs);
-      if (els.status) {
-        const notSaved = settingsError != null ? ` (settings not saved: ${settingsError})` : "";
-        els.status.textContent = `Error: ${err.message}${notSaved}`;
-        els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
+      const notSaved = settingsError != null ? ` (settings not saved: ${settingsError})` : "";
+      if (writeToVictron) {
+        unsentError = { message: err.message, atMs: failedAtMs };
+        // Once the settings are saved it is shown again without them.
+        showRunError(err.message + notSaved, () => settingsError == null && unsentError !== null);
+      } else {
+        // Stays until a plan made after this moment shows that solving works again.
+        showRunError(err.message + notSaved, () => planComputedAtMs <= failedAtMs);
       }
       deps.updateSummaryUI(els, null);
     } finally {
@@ -243,7 +252,18 @@ export function createOptimizerController({ els, services = {} }) {
 
   // Let the age of the plan count on, unless the status line has something else to say.
   function refreshPlanStatus() {
-    if (planStatus && solvesRunning === 0 && !statusHeld?.()) showPlanStatus();
+    if (solvesRunning > 0 || statusHeld?.()) return;
+    // Another message had taken its place.
+    if (unsentError) showRunError(unsentError.message, () => unsentError !== null);
+    else if (planStatus) showPlanStatus();
+  }
+
+  // Red, for as long as `isStanding()` is true.
+  function showRunError(message, isStanding) {
+    holdStatus(() => settingsNotSaved || isStanding());
+    if (!els.status) return;
+    els.status.textContent = `Error: ${message}`;
+    els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
   }
 
   // Keep the message on the status line for as long as `isHeld()` is true; null lets go.
@@ -301,6 +321,7 @@ export function createOptimizerController({ els, services = {} }) {
     planCheck?.abort(); // no answer in a minute: ask again
     const check = new AbortController();
     planCheck = check;
+    if (unsentError) void checkPlanSent(check.signal);
     let result;
     let etag = null;
     try {
@@ -317,6 +338,20 @@ export function createOptimizerController({ els, services = {} }) {
     syncRebalanceFromPlan(result.summary?.rebalanceStatus, rebalanceSavesAtPlan);
     const failures = keepRowInPlace([els.table, els.evScheduleTable], () => renderPlanResult(result));
     setPlanStatus(result, "Plan loaded", failures);
+    refreshPlanStatus();
+  }
+
+  // Let go of the error of a run that had to send its plan once a plan has
+  // reached the inverter after it. No answer, or one that says nothing, keeps it.
+  async function checkPlanSent(signal) {
+    let status;
+    try {
+      status = await deps.fetchPlanStatus({ signal });
+    } catch {
+      return;
+    }
+    if (signal.aborted || !(status?.lastPlanAtMs > unsentError.atMs)) return;
+    unsentError = null;
     refreshPlanStatus();
   }
 

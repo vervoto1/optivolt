@@ -37,6 +37,9 @@ export const fetchLastPlan = ({ etag, onEtag, signal } = {}) => getJson("/calcul
   },
 });
 
+// How planning is doing: `lastPlanAtMs` is when a plan last reached the inverter.
+export const fetchPlanStatus = ({ signal } = {}) => getJson("/status", { signal });
+
 // Also syncs the server clock from the response's Date header.
 export const fetchServerTimeZone = () =>
   getJson("/timezone", { onResponse: (response) => syncServerClock(response.headers.get("Date")) });

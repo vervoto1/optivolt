@@ -13,6 +13,7 @@ import {
   saveStoredSettings,
   requestRemoteSolve,
   fetchLastPlan,
+  fetchPlanStatus,
   fetchServerTimeZone,
   refreshVrmSettings,
   fetchHaEntityState,
@@ -123,6 +124,13 @@ describe('api.js wrappers', () => {
     // Without its own Cache-Control the browser adds "no-cache", and Express then never answers 304.
     expect(headers).toEqual({ 'If-None-Match': 'W/"1"', 'Cache-Control': 'max-age=0' });
     expect(() => onResponse({ headers: new Headers() })).not.toThrow();
+  });
+
+  it('fetchPlanStatus calls getJson /status, and can be given up', async () => {
+    const { signal } = new AbortController();
+    getJson.mockResolvedValue({ lastPlanAtMs: 1 });
+    expect(await fetchPlanStatus({ signal })).toEqual({ lastPlanAtMs: 1 });
+    expect(getJson).toHaveBeenCalledWith('/status', { signal });
   });
 
   it('refreshVrmSettings calls postJson /vrm/refresh-settings', async () => {
