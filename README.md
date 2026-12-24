@@ -394,7 +394,7 @@ The **API** exposes:
   }
   ```
 - `POST /calculate` — Builds and solves the LP with **HiGHS** from persisted settings/data. Optional body flags: `updateData` refreshes VRM series before solving, and `writeToVictron` attempts an MQTT DESS schedule write.
-- `GET /calculate/last` — Returns the cached last plan (same payload shape as `POST /calculate`, plus `computedAtMs`) without triggering a solve; 404 until a first plan has been computed. The web UI hydrates from this on page load so the dashboard renders instantly instead of waiting for a solve.
+- `GET /calculate/last` — Returns the cached last plan (same payload shape as `POST /calculate`, plus `computedAtMs`) without triggering a solve; 404 until a first plan has been computed. The web UI hydrates from this on page load so the dashboard renders instantly instead of waiting for a solve. A visible page asks again every minute, and when it is shown again, and draws a newer plan by itself; with the `ETag` of the last answer in `If-None-Match` an unchanged plan is an empty 304.
 - `GET /status` — How automatic planning is doing: `lastPlanAtMs` (last plan that reached the inverter), `lastWriteAtMs` (last schedule write), `scheduleEndMs`, `lastError` (`atMs`, `stage`, `message`), `alarm` (`sinceMs`, `reason`: `noPlan` or `shortSchedule`; `null` when all is well) and `watching` (automatic planning with writing to the inverter is on). Always 200; `/health` is separate and does not depend on it.
 - `POST /vrm/refresh-settings` — Fetches latest Dynamic ESS limits/settings from VRM and persists.
 - `GET /predictions/config` — Reads prediction configuration plus `isAddon`.

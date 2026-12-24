@@ -13,7 +13,8 @@ Browser modules providing UI logic, state management, charting, predictions, and
 |------|-------------|
 | `charts.js` | Chart.js rendering: power flows (stacked bar), SoC (line), prices (stepped), load/PV. Exports `SOLUTION_COLORS` |
 | `state.js` | UI-state binding: `snapshotUI()` captures form to config; `hydrateUI()` populates form; summary panel updates |
-| `table.js` | Schedule table with color-coded flows, DESS mappings, time formatting. Uses `SOLUTION_COLORS` |
+| `optimizer-controller.js` | Runs a solve, saves edited settings, draws a plan (`renderPlanResult()`), and follows the server's plans on an open page (`followServerPlans()`, read-only) |
+| `table.js` | Schedule table with color-coded flows, DESS mappings, time formatting. Uses `SOLUTION_COLORS`. `keepRowInPlace()` keeps the scroll position over a redraw |
 | `predictions.js` | Predictions tab: load/PV forecasting, config management, accuracy charts |
 | `predictions-validation.js` | Strategy validation: compares parameter combinations for accuracy |
 | `ui-binding.js` | DOM element references via querySelector; event handler wiring; Ctrl+Enter shortcut |
@@ -21,7 +22,7 @@ Browser modules providing UI logic, state management, charting, predictions, and
 | `save-status.js` | `showSaveStatus()`: the red bar for refused or failed settings saves, one message per form, shown on every tab |
 | `export-tariff.js` | Export-tariff card: effective-from parsing and hint, status line (`describeExportTariffStatus()`, `updateExportTariffUI()`) |
 | `extended-horizon.js` | Multi-day horizon card: defaults and the status line from `summary.extendedHorizon` (`describeExtendedHorizonStatus()`, `updateExtendedHorizonUI()`) |
-| `server-clock.js` | Server clock offset from the `GET /timezone` `Date` header: `serverNowMs()`, `syncServerClock()` |
+| `server-clock.js` | Server clock offset from the `Date` header of `GET /timezone` and `GET /calculate/last`: `serverNowMs()`, `syncServerClock()` |
 | `theme.js` | Dark mode toggle: localStorage persistence, system preference detection |
 | `utils.js` | Debounce helper for input throttling |
 
