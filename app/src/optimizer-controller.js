@@ -121,8 +121,10 @@ export function createOptimizerController({ els, services = {} }) {
   // Blocks with a refused field whose other changes are saved: they go on with a mix of new values
   // and the stored one, and the message says so for as long as the field is refused.
   const savedAroundRefused = new Set();
-  // Controls with an edit that asks for a new plan, until one is being made.
-  const editsToPlan = new Set();
+  // The fields of which an edit asks for a new plan.
+  const fieldsToPlan = new Set();
+  let planIsBehind = false; // such a field was stored, or may be, and no plan was started since
+  let savesToDo = 0; // running or waiting for their turn
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
@@ -142,20 +144,20 @@ export function createOptimizerController({ els, services = {} }) {
     void persistConfig();
   }, 600);
 
-  // An edit that changes the plan. A number field that was emptied changes nothing, and takes back
-  // the edits of that field that were still waiting for a plan.
+  // An edit that changes the plan. Emptying a number field changes nothing, and takes back an edit of
+  // that field that was still waiting. If the save that follows has something else to store that asks
+  // for a plan, it makes one (see persistConfig).
   function solveAfterEdit(control) {
-    if (deps.settingsFieldsForElement(els, control).some(shown.isEmptied)) {
-      editsToPlan.delete(control);
-      if (editsToPlan.size === 0) debounceRun.cancel();
+    const fields = deps.settingsFieldsForElement(els, control);
+    if (fields.some(shown.isEmptied)) {
+      debounceRun.cancel();
       return;
     }
-    editsToPlan.add(control);
+    for (const field of fields) fieldsToPlan.add(field);
     debounceRun();
   }
 
   async function onRun() {
-    editsToPlan.clear();
     solvesRunning += 1;
     planCheck?.abort(); // this solve overtakes its answer
     if (typeof persistConfigDebounced.cancel === "function") {
@@ -181,6 +183,7 @@ export function createOptimizerController({ els, services = {} }) {
       // rejection must stay on screen though: the success label below would
       // otherwise replace it, and every later edit would be dropped unseen.
       settingsError = await savePendingConfig();
+      planIsBehind = false;
 
       const updateData = !!els.updateDataBeforeRun?.checked;
       writeToVictron = !!els.pushToVictron?.checked;
@@ -552,7 +555,9 @@ export function createOptimizerController({ els, services = {} }) {
   // to the error message when the save failed, else null (also when there was
   // nothing to save).
   function savePendingConfig() {
+    savesToDo += 1;
     const run = saveChain.then(saveDirtySettings).then((settingsError) => {
+      savesToDo -= 1;
       // On every tab: a refused field keeps the typed value, and the status line
       // is on the Optimizer tab only. Goes away with the save that carries
       // everything again.
@@ -674,6 +679,8 @@ export function createOptimizerController({ els, services = {} }) {
   async function saveKeys(keys, form, fields) {
     const result = { saved: [], failures: [], stored: null, refusedOver: new Map(), refusedFields: new Set() };
     const changedOf = (key) => fields.get(key).filter((field) => !result.refusedFields.has(field));
+    // These fields are stored, or may be.
+    const planFor = (stored) => { planIsBehind ||= stored.some((field) => fieldsToPlan.has(field)); };
     const attempt = async (list) => {
       const patch = {};
       for (const key of list) patch[key] = form[key];
@@ -682,6 +689,7 @@ export function createOptimizerController({ els, services = {} }) {
         const response = await (list.some((key) => isBlock(form[key])) ? deps.saveConfig(patch, changed) : deps.saveConfig(patch));
         result.saved.push(...list);
         for (const key of list) result.refusedOver.delete(key); // read before this save
+        planFor(changed);
         shown.hear(form, changed);
         if (response?.settings && typeof response.settings === "object") {
           result.stored = response.settings;
@@ -707,8 +715,10 @@ export function createOptimizerController({ els, services = {} }) {
         if (error?.status !== 400 || list.length === 1) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: list, message });
-          if (mayBeStored(error)) shown.forget(changed);
-          else if (error.stored) result.refusedOver.set(list[0], error.stored);
+          if (mayBeStored(error)) {
+            planFor(changed);
+            shown.forget(changed);
+          } else if (error.stored) result.refusedOver.set(list[0], error.stored);
           return;
         }
         const named = list.filter((key) => messageNamesSetting(message, key));
@@ -768,6 +778,9 @@ export function createOptimizerController({ els, services = {} }) {
       els.status.textContent = `Settings error: ${settingsError}`;
       els.status.className = "text-sm font-medium text-red-600 dark:text-red-400";
     }
+    // Saved without a run of its own, such as a change that had failed before and went along. The
+    // last save in the queue sees to the plan: a run in it makes one anyway.
+    if (planIsBehind && savesToDo === 0) debounceRun();
   }
 
   function queuePersistSnapshot() {
