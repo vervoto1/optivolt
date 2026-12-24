@@ -1462,6 +1462,90 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
     expect(toldAt().length).toBe(1);
   });
 
+  describe('ordinary refusals do not add up to a message', () => {
+    /** Stop and Auto: the tries start again at once, without the growing wait. */
+    const pressStopAndAuto = async () => { wants(false, { mode: 'manual_stop' }); await tick(); wants(true); };
+
+    it('Stop and Auto are pressed while the car has just fallen asleep: more than six refusals in ten minutes', async () => {
+      for (let i = 0; i < 3; i++) {
+        await ticks(2);
+        await pressStopAndAuto();
+      }
+      await ticks(2);
+      expect(starts()).toEqual([1, 2, 4, 5, 7, 8, 10, 11]);
+      answers = () => null; // Home Assistant has looked at the car
+      await ticks(60);
+      expect(shown).toBe('on');
+      expect(told).toEqual([]);
+    });
+
+    it('but when it goes on refusing, the first try that comes 17 minutes after the first one tells the owner', async () => {
+      for (let i = 0; i < 3; i++) {
+        await ticks(2);
+        await pressStopAndAuto();
+      }
+      await ticks(30);
+      expect(starts().slice(6, 11)).toEqual([10, 11, 13, 17, 22]);
+      expect(toldAt()[0]).toBe(22 + 1);
+      expect(told[0][1].message).toContain('since 14 Nov, 23:14, 11 times so far');
+    });
+
+    it('a first try from the button, half a minute before a tick, does not delay the message', async () => {
+      t -= MIN / 2;
+      await tick(); // at half past 0
+      t -= MIN / 2;
+      await ticks(30);
+      expect(starts().slice(0, 6)).toEqual([0.5, 1, 3, 7, 12, 17]);
+      expect(toldAt()[0]).toBe(18);
+    });
+
+    it('no message either when that try got no answer, and the car charges after all', async () => {
+      for (let i = 0; i < 3; i++) {
+        await ticks(2);
+        await pressStopAndAuto();
+      }
+      await ticks(12);
+      answers = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      await tick(); // the try at 22
+      expect(starts().at(-1)).toBe(22);
+      answers = refusal; // "is_charging"
+      await ticks(10);
+      shown = 'on';
+      await ticks(60);
+      expect(told).toEqual([]);
+    });
+
+    /** Refuses in a block of `minutes`, and then the plan is idle until `next` minutes after the first try. */
+    const blockUntil = async (minutes, next) => {
+      await ticks(minutes);
+      wants(false);
+      await tick();
+      t = NOW + (1 + next) * MIN;
+      wants(true);
+    };
+
+    it('three on one day and four on the next', async () => {
+      await blockUntil(5, 24 * 60);
+      await ticks(10);
+      expect(starts().length).toBe(3 + 4);
+      answers = () => null;
+      await ticks(60);
+      expect(told).toEqual([]);
+    });
+
+    it.each([
+      ['12 hours old or less: they count', 12 * 60 - 10, 0, 'since 14 Nov, 23:14, 6 times so far', 3],
+      ['more than 12 hours old: they count neither for the number nor for "since"', 12 * 60 - 1, 18, 'since 15 Nov, 11:13, 6 times so far', 6],
+    ])('refusals that are %s', async (_what, next, after, text, triesInSecond) => {
+      await blockUntil(5, next);
+      log.length = 0;
+      await ticks(40);
+      expect(told[0][1].message).toContain(text);
+      expect(starts()[triesInSecond - 1]).toBe(toldAt()[0] - 1);
+      if (after) expect(toldAt()[0]).toBe(1 + next + after);
+    });
+  });
+
   it.each([[77, true], [78, false], [null, false]])('at a level of %s of 80: %s', async (level, isTold) => {
     car.liveSoc_percent = level;
     await ticks(60);
