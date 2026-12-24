@@ -3,14 +3,16 @@ import { parseQuickSettingSelection, writeQuickSettingSelection } from "./optimi
 import { fmtZonedDDMM, fmtZonedHHMM, withDisplayTimeZone } from "./time-zone.js";
 import { EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM, updateExportTariffUI } from "./export-tariff.js";
 import { EXTENDED_HORIZON_DEFAULTS, updateExtendedHorizonUI } from "./extended-horizon.js";
+import { createShownValues } from "./form-save.js";
 
 // ---------- UI <-> settings snapshot ----------
 /* v8 ignore start — all optional-chaining (?.) branches are untestable when els is always a complete DOM element map */
 /**
  * Every persisted setting the form owns: top-level settings key -> a reader
- * that builds its value from the form controls (undefined = leave it out).
+ * that builds its value from the form controls (undefined = leave it out), or,
+ * for a setting that is saved as one block, a reader for each of its fields.
  * The els entries each reader touches are also what ties a control to its
- * key (see settingsKeysForElement), so a field added here is tracked as an
+ * key and field (see fieldControls), so a field added here is tracked as an
  * edit and saved without any further wiring.
  */
 const SETTINGS_FIELDS = {
@@ -38,12 +40,12 @@ const SETTINGS_FIELDS = {
   // DATA. evLoad has no UI source — the legacy "Home Assistant" reader was
   // removed and manual injection (POST /data) is the only path, so it is not
   // part of the client snapshot; the server keeps its persisted default.
-  dataSources: (els) => ({
-    prices: els.sourcePrices?.value || "vrm",
-    load: els.sourceLoad?.value || "vrm",
-    pv: els.sourcePv?.value || "vrm",
-    soc: els.sourceSoc?.value || "mqtt",
-  }),
+  dataSources: {
+    prices: (els) => els.sourcePrices?.value || "vrm",
+    load: (els) => els.sourceLoad?.value || "vrm",
+    pv: (els) => els.sourcePv?.value || "vrm",
+    soc: (els) => els.sourceSoc?.value || "mqtt",
+  },
 
   // ALGORITHM
   rebalanceEnabled: (els) => !!els.rebalanceEnabled?.checked,
@@ -53,123 +55,123 @@ const SETTINGS_FIELDS = {
   haUrl: (els) => els.haUrl?.value ?? '',
 
   // CV PHASE TUNING
-  cvPhase: (els) => ({
-    enabled: els.cvEnabled?.checked ?? false,
-    thresholds: [
+  cvPhase: {
+    enabled: (els) => els.cvEnabled?.checked ?? false,
+    thresholds: (els) => [
       { soc_percent: +els.cvThreshold1Soc?.value, maxChargePower_W: +els.cvThreshold1Power?.value },
       { soc_percent: +els.cvThreshold2Soc?.value, maxChargePower_W: +els.cvThreshold2Power?.value },
     ].filter(t => t.soc_percent > 0 && t.maxChargePower_W > 0),
-  }),
+  },
 
   // BATTERY CHARGE-CURRENT CONTROLLER — always send complete object (shallow merge safe)
-  batteryChargeControl: (els) => ({
-    enabled: els.bccEnabled?.checked ?? false,
-    dryRun: els.bccDryRun?.checked ?? true,
-    controlIntervalSeconds: Math.max(5, num(els.bccInterval?.value) ?? 30),
-    emergencyVoltage: num(els.bccEmergency?.value) ?? 3.65,
-    reduceVoltage: num(els.bccReduce?.value) ?? 3.5,
-    restoreVoltage: num(els.bccRestore?.value) ?? 3.4,
-    stabilizationSeconds: Math.max(0, num(els.bccStabilization?.value) ?? 30),
-    currentLevels: parseLevels(els.bccLevels?.value),
-  }),
+  batteryChargeControl: {
+    enabled: (els) => els.bccEnabled?.checked ?? false,
+    dryRun: (els) => els.bccDryRun?.checked ?? true,
+    controlIntervalSeconds: (els) => Math.max(5, num(els.bccInterval?.value) ?? 30),
+    emergencyVoltage: (els) => num(els.bccEmergency?.value) ?? 3.65,
+    reduceVoltage: (els) => num(els.bccReduce?.value) ?? 3.5,
+    restoreVoltage: (els) => num(els.bccRestore?.value) ?? 3.4,
+    stabilizationSeconds: (els) => Math.max(0, num(els.bccStabilization?.value) ?? 30),
+    currentLevels: (els) => parseLevels(els.bccLevels?.value),
+  },
 
   // BATTERY CELL-BALANCING TUNER — always send complete object (shallow merge safe)
-  batteryBalanceControl: (els) => ({
-    enabled: els.bbcEnabled?.checked ?? false,
-    dryRun: els.bbcDryRun?.checked ?? true,
-    controlIntervalSeconds: Math.max(5, num(els.bbcInterval?.value) ?? 300),
-    highCurrentThreshold_A: Math.max(0, num(els.bbcHighCurrent?.value) ?? 50),
-    tightTrigger: num(els.bbcTightTrigger?.value) ?? 0.005,
-    looseTrigger: num(els.bbcLooseTrigger?.value) ?? 0.02,
-    step: num(els.bbcStep?.value) ?? 0.05,
-    topCap: num(els.bbcTopCap?.value) ?? 3.55,
-    criticalHighVoltage: num(els.bbcCriticalHigh?.value) ?? 3.549,
-    topStart: num(els.bbcTopStart?.value) ?? 3.45,
-    bottomTop: num(els.bbcBottomTop?.value) ?? 3.4,
-    bottomFloor: num(els.bbcBottomFloor?.value) ?? 2.9,
-    maxWarnVoltage: num(els.bbcMaxWarn?.value) ?? 3.6,
-  }),
+  batteryBalanceControl: {
+    enabled: (els) => els.bbcEnabled?.checked ?? false,
+    dryRun: (els) => els.bbcDryRun?.checked ?? true,
+    controlIntervalSeconds: (els) => Math.max(5, num(els.bbcInterval?.value) ?? 300),
+    highCurrentThreshold_A: (els) => Math.max(0, num(els.bbcHighCurrent?.value) ?? 50),
+    tightTrigger: (els) => num(els.bbcTightTrigger?.value) ?? 0.005,
+    looseTrigger: (els) => num(els.bbcLooseTrigger?.value) ?? 0.02,
+    step: (els) => num(els.bbcStep?.value) ?? 0.05,
+    topCap: (els) => num(els.bbcTopCap?.value) ?? 3.55,
+    criticalHighVoltage: (els) => num(els.bbcCriticalHigh?.value) ?? 3.549,
+    topStart: (els) => num(els.bbcTopStart?.value) ?? 3.45,
+    bottomTop: (els) => num(els.bbcBottomTop?.value) ?? 3.4,
+    bottomFloor: (els) => num(els.bbcBottomFloor?.value) ?? 2.9,
+    maxWarnVoltage: (els) => num(els.bbcMaxWarn?.value) ?? 3.6,
+  },
 
   // Auto-Calculate — always send complete object (shallow merge safe)
-  autoCalculate: (els) => ({
-    enabled: els.autoCalcEnabled?.checked ?? false,
-    intervalMinutes: Math.max(1, Number(els.autoCalcInterval?.value) || 15),
-    updateData: els.autoCalcUpdateData?.checked ?? true,
-    writeToVictron: els.autoCalcWriteVictron?.checked ?? true,
-  }),
+  autoCalculate: {
+    enabled: (els) => els.autoCalcEnabled?.checked ?? false,
+    intervalMinutes: (els) => Math.max(1, Number(els.autoCalcInterval?.value) || 15),
+    updateData: (els) => els.autoCalcUpdateData?.checked ?? true,
+    writeToVictron: (els) => els.autoCalcWriteVictron?.checked ?? true,
+  },
 
   planAlarmNotifyService: (els) => (els.planAlarmNotifyService?.value ?? '').trim(),
 
   // DESS Price Refresh — always send complete object (shallow merge safe)
-  dessPriceRefresh: (els) => ({
-    enabled: els.dessRefreshEnabled?.checked ?? false,
-    time: els.dessRefreshTime?.value ?? '23:00',
-    durationMinutes: Math.max(5, Number(els.dessRefreshDuration?.value) || 15),
-  }),
+  dessPriceRefresh: {
+    enabled: (els) => els.dessRefreshEnabled?.checked ?? false,
+    time: (els) => els.dessRefreshTime?.value ?? '23:00',
+    durationMinutes: (els) => Math.max(5, Number(els.dessRefreshDuration?.value) || 15),
+  },
 
   // Shore Current Optimizer — always send complete object (shallow merge safe)
-  shoreOptimizer: (els) => ({
-    enabled: els.shoreOptEnabled?.checked ?? false,
-    dryRun: els.shoreOptDryRun?.checked ?? true,
-    tickMs: Math.max(1000, num(els.shoreOptTickMs?.value) ?? 3000),
-    stepA: num(els.shoreOptStepA?.value) ?? 0.5,
-    minShoreA: num(els.shoreOptMinShoreA?.value) ?? 0,
-    maxShoreA: num(els.shoreOptMaxShoreA?.value) ?? 25,
-    minChargingPowerW: Math.max(0, num(els.shoreOptMinChargingPowerW?.value) ?? 200),
-    gateOnDessSchedule: els.shoreOptGateOnDess?.checked ?? true,
-    portalId: els.shoreOptPortalId?.value ?? 'c0619ab6bd28',
-    multiInstance: num(els.shoreOptMultiInstance?.value) ?? 6,
-    acInputIndex: num(els.shoreOptAcInputIndex?.value) ?? 1,
-    mpptInstance: num(els.shoreOptMpptInstance?.value) ?? 0,
-    batteryInstance: num(els.shoreOptBatteryInstance?.value) ?? 512,
-  }),
+  shoreOptimizer: {
+    enabled: (els) => els.shoreOptEnabled?.checked ?? false,
+    dryRun: (els) => els.shoreOptDryRun?.checked ?? true,
+    tickMs: (els) => Math.max(1000, num(els.shoreOptTickMs?.value) ?? 3000),
+    stepA: (els) => num(els.shoreOptStepA?.value) ?? 0.5,
+    minShoreA: (els) => num(els.shoreOptMinShoreA?.value) ?? 0,
+    maxShoreA: (els) => num(els.shoreOptMaxShoreA?.value) ?? 25,
+    minChargingPowerW: (els) => Math.max(0, num(els.shoreOptMinChargingPowerW?.value) ?? 200),
+    gateOnDessSchedule: (els) => els.shoreOptGateOnDess?.checked ?? true,
+    portalId: (els) => els.shoreOptPortalId?.value ?? 'c0619ab6bd28',
+    multiInstance: (els) => num(els.shoreOptMultiInstance?.value) ?? 6,
+    acInputIndex: (els) => num(els.shoreOptAcInputIndex?.value) ?? 1,
+    mpptInstance: (els) => num(els.shoreOptMpptInstance?.value) ?? 0,
+    batteryInstance: (els) => num(els.shoreOptBatteryInstance?.value) ?? 512,
+  },
 
   // PV Curtailment — always send complete object (shallow merge safe)
-  pvCurtailment: (els) => ({
-    enabled: els.pvCurtailEnabled?.checked ?? false,
-    dryRun: els.pvCurtailDryRun?.checked ?? true,
-    tickMs: Math.max(1000, num(els.pvCurtailTickMs?.value) ?? 30000),
-    minPvPowerW: Math.max(0, num(els.pvCurtailMinPvPowerW?.value) ?? 100),
-    minGridHeadroomW: Math.max(0, num(els.pvCurtailMinGridHeadroomW?.value) ?? 100),
-    negativePriceThreshold_cents_per_kWh: num(els.pvCurtailPriceThreshold?.value) ?? 0,
-    portalId: els.pvCurtailPortalId?.value ?? 'c0619ab6bd28',
-    acsystemInstance: num(els.pvCurtailAcsystemInstance?.value) ?? 0,
-    enphaseSwitchEntity: els.pvCurtailEnphaseSwitch?.value ?? '',
-  }),
+  pvCurtailment: {
+    enabled: (els) => els.pvCurtailEnabled?.checked ?? false,
+    dryRun: (els) => els.pvCurtailDryRun?.checked ?? true,
+    tickMs: (els) => Math.max(1000, num(els.pvCurtailTickMs?.value) ?? 30000),
+    minPvPowerW: (els) => Math.max(0, num(els.pvCurtailMinPvPowerW?.value) ?? 100),
+    minGridHeadroomW: (els) => Math.max(0, num(els.pvCurtailMinGridHeadroomW?.value) ?? 100),
+    negativePriceThreshold_cents_per_kWh: (els) => num(els.pvCurtailPriceThreshold?.value) ?? 0,
+    portalId: (els) => els.pvCurtailPortalId?.value ?? 'c0619ab6bd28',
+    acsystemInstance: (els) => num(els.pvCurtailAcsystemInstance?.value) ?? 0,
+    enphaseSwitchEntity: (els) => els.pvCurtailEnphaseSwitch?.value ?? '',
+  },
 
   // HA Price Config — always send complete object (shallow merge safe)
-  haPriceConfig: (els) => ({
-    sensor: els.haPriceSensor?.value ?? '',
-    todayAttribute: els.haPriceTodayAttr?.value ?? 'today_hourly_prices',
-    tomorrowAttribute: els.haPriceTomorrowAttr?.value ?? 'tomorrow_hourly_prices',
-    timeKey: els.haPriceTimeKey?.value ?? 'time',
-    valueKey: els.haPriceValueKey?.value ?? 'value',
-    valueMultiplier: Number(els.haPriceMultiplier?.value) || 100,
-    importEqualsExport: els.haPriceImportEqualsExport?.checked ?? true,
-    priceInterval: Number(els.haPriceInterval?.value) || 60,
-    exportSensor: els.haPriceExportSensor?.value ?? '',
-  }),
+  haPriceConfig: {
+    sensor: (els) => els.haPriceSensor?.value ?? '',
+    todayAttribute: (els) => els.haPriceTodayAttr?.value ?? 'today_hourly_prices',
+    tomorrowAttribute: (els) => els.haPriceTomorrowAttr?.value ?? 'tomorrow_hourly_prices',
+    timeKey: (els) => els.haPriceTimeKey?.value ?? 'time',
+    valueKey: (els) => els.haPriceValueKey?.value ?? 'value',
+    valueMultiplier: (els) => Number(els.haPriceMultiplier?.value) || 100,
+    importEqualsExport: (els) => els.haPriceImportEqualsExport?.checked ?? true,
+    priceInterval: (els) => Number(els.haPriceInterval?.value) || 60,
+    exportSensor: (els) => els.haPriceExportSensor?.value ?? '',
+  },
 
   // Export tariff — always send complete object (shallow merge safe)
-  exportTariff: (els) => ({
-    mode: els.exportTariffMode?.value || 'auto',
-    effectiveFrom: (els.exportTariffEffectiveFrom?.value ?? EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM).trim(),
-    fee_cents_per_kWh: num(els.exportTariffFee?.value) ?? 0,
-    negativePrice: els.exportTariffNegativePrice?.value || 'floorZero',
-    terminalSocValuation: els.exportTariffTerminal?.value || 'tailMin',
-    terminalTail_h: num(els.exportTariffTail?.value) ?? 6,
-  }),
+  exportTariff: {
+    mode: (els) => els.exportTariffMode?.value || 'auto',
+    effectiveFrom: (els) => (els.exportTariffEffectiveFrom?.value ?? EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM).trim(),
+    fee_cents_per_kWh: (els) => num(els.exportTariffFee?.value) ?? 0,
+    negativePrice: (els) => els.exportTariffNegativePrice?.value || 'floorZero',
+    terminalSocValuation: (els) => els.exportTariffTerminal?.value || 'tailMin',
+    terminalTail_h: (els) => num(els.exportTariffTail?.value) ?? 6,
+  },
 
   // Multi-day horizon — always send complete object (shallow merge safe)
-  extendedHorizon: (els) => ({
-    mode: els.extendedHorizonMode?.value || EXTENDED_HORIZON_DEFAULTS.mode,
-    extraDays: num(els.extendedHorizonExtraDays?.value) ?? EXTENDED_HORIZON_DEFAULTS.extraDays,
-    forecastUrl: (els.extendedHorizonForecastUrl?.value ?? EXTENDED_HORIZON_DEFAULTS.forecastUrl).trim(),
-    region: els.extendedHorizonRegion?.value || EXTENDED_HORIZON_DEFAULTS.region,
-    importVat_percent: num(els.extendedHorizonVat?.value) ?? EXTENDED_HORIZON_DEFAULTS.importVat_percent,
-    riskMargin_cents_per_kWh: num(els.extendedHorizonRiskMargin?.value) ?? EXTENDED_HORIZON_DEFAULTS.riskMargin_cents_per_kWh,
-    refreshMinutes: num(els.extendedHorizonRefresh?.value) ?? EXTENDED_HORIZON_DEFAULTS.refreshMinutes,
-  }),
+  extendedHorizon: {
+    mode: (els) => els.extendedHorizonMode?.value || EXTENDED_HORIZON_DEFAULTS.mode,
+    extraDays: (els) => num(els.extendedHorizonExtraDays?.value) ?? EXTENDED_HORIZON_DEFAULTS.extraDays,
+    forecastUrl: (els) => (els.extendedHorizonForecastUrl?.value ?? EXTENDED_HORIZON_DEFAULTS.forecastUrl).trim(),
+    region: (els) => els.extendedHorizonRegion?.value || EXTENDED_HORIZON_DEFAULTS.region,
+    importVat_percent: (els) => num(els.extendedHorizonVat?.value) ?? EXTENDED_HORIZON_DEFAULTS.importVat_percent,
+    riskMargin_cents_per_kWh: (els) => num(els.extendedHorizonRiskMargin?.value) ?? EXTENDED_HORIZON_DEFAULTS.riskMargin_cents_per_kWh,
+    refreshMinutes: (els) => num(els.extendedHorizonRefresh?.value) ?? EXTENDED_HORIZON_DEFAULTS.refreshMinutes,
+  },
 
   // EV CHARGING
   evEnabled: (els) => !!els.evEnabled?.checked,
@@ -219,14 +221,29 @@ const SETTINGS_FIELDS = {
 
 export function snapshotUI(els) {
   const nextConfig = {};
-  for (const [key, read] of Object.entries(SETTINGS_FIELDS)) {
-    const value = read(els);
+  for (const [key, spec] of Object.entries(SETTINGS_FIELDS)) {
+    const value = typeof spec === "function"
+      ? spec(els)
+      : Object.fromEntries(Object.entries(spec).map(([name, read]) => [name, read(els)]));
     if (value !== undefined) nextConfig[key] = value;
   }
   return nextConfig;
 }
 
-// For each settings key, the names of the els entries its reader touches.
+/** The fields of a settings key: "key.name" for each one of a block, else the key itself. */
+export function settingsFields(key) {
+  const spec = SETTINGS_FIELDS[key];
+  return typeof spec === "object" ? Object.keys(spec).map((name) => `${key}.${name}`) : [key];
+}
+
+// What each form showed when it was last filled or saved; a save sends what differs from it.
+const shownByForm = new WeakMap();
+export function shownValues(els) {
+  if (!shownByForm.has(els)) shownByForm.set(els, createShownValues());
+  return shownByForm.get(els);
+}
+
+// For each field, the names of the els entries its reader touches.
 // Found by running each reader once against a proxy that records property
 // reads; every reader reads all of its controls on every call (optional
 // chaining still reads `els.x`), so one run is complete.
@@ -235,52 +252,56 @@ function fieldControls(els) {
   let controls = fieldControlsCache.get(els);
   if (controls) return controls;
   controls = new Map();
-  for (const [key, read] of Object.entries(SETTINGS_FIELDS)) {
-    const names = new Set();
-    const tracker = new Proxy(els, {
-      get(target, prop, receiver) {
-        if (typeof prop === "string") names.add(prop);
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-    read(tracker);
-    controls.set(key, names);
+  for (const [key, spec] of Object.entries(SETTINGS_FIELDS)) {
+    for (const field of settingsFields(key)) {
+      const read = typeof spec === "function" ? spec : spec[field.slice(key.length + 1)];
+      const names = new Set();
+      const tracker = new Proxy(els, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") names.add(prop);
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      read(tracker);
+      controls.set(field, names);
+    }
   }
   fieldControlsCache.set(els, controls);
   return controls;
 }
 
+/** The fields whose value is read from `element` (empty for any other element). */
+export function settingsFieldsForElement(els, element) {
+  if (!element) return [];
+  return [...fieldControls(els)]
+    .filter(([, names]) => [...names].some((name) => els[name] === element))
+    .map(([field]) => field);
+}
+
 /** The settings keys whose value is read from `element` (empty for any other element). */
 export function settingsKeysForElement(els, element) {
-  const keys = [];
-  if (!element) return keys;
-  for (const [key, names] of fieldControls(els)) {
-    for (const name of names) {
-      if (els[name] === element) {
-        keys.push(key);
-        break;
-      }
-    }
-  }
-  return keys;
+  return [...new Set(settingsFieldsForElement(els, element).map((field) => field.split(".")[0]))];
 }
 
 /**
- * Write only the controls of `keys` from `settings` (a full settings object,
- * e.g. the POST /settings response). hydrateUI runs on a map holding just
- * those controls, so nothing else on the page is touched.
+ * Write only the controls of `keys` (settings keys, or single fields of a
+ * block) from `settings` (a full settings object, e.g. the POST /settings
+ * response). fillForm runs on a map holding just those controls, so nothing
+ * else on the page is touched.
  */
 export function hydrateSettingsKeys(els, settings, keys) {
   const controls = fieldControls(els);
+  const fields = keys.flatMap(settingsFields);
   const subset = {};
-  for (const key of keys) {
-    for (const name of controls.get(key) ?? []) {
+  for (const field of fields) {
+    for (const name of controls.get(field) ?? []) {
       if (els[name]) subset[name] = els[name];
     }
   }
   if (Object.keys(subset).length === 0) return;
-  hydrateUI(subset, settings);
-  // hydrateUI derives these from the subset, which may lack the controls
+  fillForm(subset, settings);
+  shownValues(els).remember(snapshotUI(els), fields);
+  // fillForm derives these from the subset, which may lack the controls
   // they read or write; recompute them against the whole form.
   updateTerminalCustomUI(els);
   updateEvChargingSpeedHint(els, settings);
@@ -289,6 +310,11 @@ export function hydrateSettingsKeys(els, settings, keys) {
 }
 
 export function hydrateUI(els, obj = {}) {
+  fillForm(els, obj);
+  shownValues(els).remember(snapshotUI(els));
+}
+
+function fillForm(els, obj) {
   // SYSTEM
   setIfDef(els.step, obj.stepSize_m);
   setIfDef(els.cap, obj.batteryCapacity_Wh);

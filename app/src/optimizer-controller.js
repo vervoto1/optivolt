@@ -11,9 +11,13 @@ import { showSaveStatus } from "./save-status.js";
 import { serverNowMs } from "./server-clock.js";
 import { fetchLastPlan, fetchPlanStatus, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
+import { isBlock, mayBeStored } from "./form-save.js";
 import {
   hydrateSettingsKeys,
+  settingsFields,
+  settingsFieldsForElement,
   settingsKeysForElement,
+  shownValues,
   snapshotUI,
   updatePlanMeta,
   updateRebalanceNudgeUI,
@@ -54,6 +58,7 @@ export function createOptimizerController({ els, services = {} }) {
     // Called after controls were refilled from the server, so copies of them
     // elsewhere on the page (the pinned quick-settings fields) can follow.
     onSettingsRehydrated: () => {},
+    settingsFieldsForElement,
     settingsKeysForElement,
     snapshotUI,
     updateEvPanel,
@@ -90,6 +95,9 @@ export function createOptimizerController({ els, services = {} }) {
   // cycle, stepSize_m or system limits from a VRM refresh, an edit in another
   // tab) is not reverted by a form that still shows the old one, and a value
   // the user did set is always sent, even when it matches an older one.
+  // Of a setting that is saved as one block only the fields that differ from
+  // what the form showed are the user's; saveConfig takes the rest from the
+  // server.
   const dirtyKeys = new Map();
   let editGeneration = 0;
   // How many saves have started with each key, so a plan solved before a
@@ -98,8 +106,9 @@ export function createOptimizerController({ els, services = {} }) {
   let rebalanceSavesAtPlan = 0; // that count for rebalancing when the last plan was drawn
   // Saves run one at a time, in order, so they cannot complete out of order.
   let saveChain = Promise.resolve();
-  // Server values not yet shown because the control was being typed in
-  // (key -> stored value); shown once the user leaves it without editing.
+  // Fields whose server value is not shown yet because the control was being
+  // typed in (field -> the settings to fill it from); shown once the user
+  // leaves it without editing.
   const pendingRefill = new Map();
 
   const debounceRun = deps.debounce(onRun, 250);
@@ -434,24 +443,30 @@ export function createOptimizerController({ els, services = {} }) {
     }
   }
 
-  // The settings keys of a control: those read from it, or, for a pinned
-  // quick-settings copy, the key of the field it copies. `control` is an event
-  // target or the focused element.
-  function keysOfControl(control) {
-    const keys = new Set(deps.settingsKeysForElement(els, control));
+  // The settings fields of a control: those read from it, or, for a pinned
+  // quick-settings copy, the field it copies. `control` is an event target or
+  // the focused element.
+  function fieldsOfControl(control) {
+    const fields = new Set(deps.settingsFieldsForElement(els, control));
     const mirrorOf = control.dataset?.optimizerQuickMirror;
-    if (mirrorOf) keys.add(mirrorOf);
-    return keys;
+    if (mirrorOf) fields.add(mirrorOf);
+    return fields;
   }
 
-  // Keys whose control the user is in right now. Refilling it would move the
+  // Fields whose control the user is in right now. Refilling it would move the
   // caret or undo what is being typed.
-  function keysBeingEdited() {
+  function fieldsBeingEdited() {
     /* v8 ignore next — environment guard: document is always defined in the browser/jsdom contexts this runs in */
     if (typeof document === "undefined") return new Set();
     const focused = document.activeElement;
     if (!focused || focused === document.body) return new Set();
-    return keysOfControl(focused);
+    return fieldsOfControl(focused);
+  }
+
+  // The fields of `key` that the user edited and that `form`, the form as it
+  // is now, still holds a change in.
+  function changedFields(form, key) {
+    return isBlock(form[key]) ? shownValues(els).changed({ [key]: form[key] }) : [key];
   }
 
   // Listen (capturing, so before any control's own handler queues a save)
@@ -467,10 +482,14 @@ export function createOptimizerController({ els, services = {} }) {
     root.addEventListener("input", onEdit, true);
     root.addEventListener("change", onEdit, true);
     root.addEventListener("focusout", (event) => {
-      const left = [...keysOfControl(event.target)].filter((key) => pendingRefill.has(key));
+      const left = [...fieldsOfControl(event.target)].filter((field) => pendingRefill.has(field));
       if (left.length === 0) return;
       // Run once focus has moved on, so the next focused control is known.
-      setTimeout(() => rehydrateFromServer(Object.fromEntries(pendingRefill), left), 0);
+      setTimeout(() => {
+        for (const field of left) {
+          if (pendingRefill.has(field)) refillFields(pendingRefill.get(field), [field]);
+        }
+      }, 0);
     }, true);
   }
 
@@ -495,8 +514,8 @@ export function createOptimizerController({ els, services = {} }) {
     return run;
   }
 
-  // POST the edited keys' current form values as a partial patch; the server
-  // merges it onto its current settings. On success each key is clean again
+  // Save the edited keys as a partial patch: their current form values, and of
+  // a block only the changed fields (see saveConfig). On success each key is clean again
   // unless it was edited while the request ran, and its controls are
   // rehydrated from the stored settings in the response so server-side
   // normalisation (rounding, clamps) shows. A key the server rejects stays
@@ -516,24 +535,27 @@ export function createOptimizerController({ els, services = {} }) {
     const form = deps.snapshotUI(els);
     const generations = new Map(dirtyKeys);
     const keys = [];
+    const fields = new Map(); // of each key, those to save
     for (const key of dirtyKeys.keys()) {
-      if (hasOwn(form, key)) keys.push(key);
-      // No form value (a cleared HA token: "keep the stored one"): nothing to send.
+      fields.set(key, hasOwn(form, key) ? changedFields(form, key) : []);
+      if (fields.get(key).length > 0) keys.push(key);
+      // No form value (a cleared HA token: "keep the stored one"), or a block
+      // whose fields were all set back: nothing to send.
       else dirtyKeys.delete(key);
     }
     if (keys.length === 0) return null;
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
-    const { saved, failures, stored } = await saveKeys(keys, form);
+    const { saved, failures, stored, refusedOver } = await saveKeys(keys, form, fields);
 
-    const settled = [];
     for (const key of saved) {
       pendingRefill.delete(key);
-      if (dirtyKeys.get(key) !== generations.get(key)) continue; // edited again meanwhile
-      dirtyKeys.delete(key);
-      settled.push(key);
+      shownValues(els).remember(form, fields.get(key));
+      if (dirtyKeys.get(key) === generations.get(key)) dirtyKeys.delete(key); // else edited again meanwhile
     }
-    if (stored) rehydrateFromServer(stored, settled);
+    if (stored) rehydrateFromServer(stored, saved);
+    // The refusal can be about a value from elsewhere that this form doesn't show yet.
+    for (const [key, settings] of refusedOver) rehydrateFromServer(settings, [key]);
     if (failures.length === 0) return null;
     return [...new Set(failures.map((failure) => failure.message))].join("; ");
   }
@@ -544,13 +566,14 @@ export function createOptimizerController({ els, services = {} }) {
   // So one invalid field (a cleared efficiency, or a min SoC typed above the
   // max) cannot hold back a safety switch such as "Write to Victron" saved
   // with it. Network and server errors keep everything for the next save.
-  async function saveKeys(keys, form) {
-    const result = { saved: [], failures: [], stored: null };
+  async function saveKeys(keys, form, fields) {
+    const result = { saved: [], failures: [], stored: null, refusedOver: new Map() };
     const attempt = async (list) => {
       const patch = {};
       for (const key of list) patch[key] = form[key];
+      const changed = list.flatMap((key) => fields.get(key));
       try {
-        const response = await deps.saveConfig(patch);
+        const response = await (list.some((key) => isBlock(form[key])) ? deps.saveConfig(patch, changed) : deps.saveConfig(patch));
         result.saved.push(...list);
         if (response?.settings && typeof response.settings === "object") result.stored = response.settings;
       } catch (error) {
@@ -558,12 +581,15 @@ export function createOptimizerController({ els, services = {} }) {
         if (error?.status !== 400 || list.length === 1) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: list, message });
+          if (mayBeStored(error)) shownValues(els).forget(changed);
+          else if (error.stored) result.refusedOver.set(list[0], error.stored);
           return;
         }
         const named = list.filter((key) => messageNamesSetting(message, key));
         if (named.length > 0 && named.length < list.length) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: named, message });
+          if (error.stored) for (const key of named) result.refusedOver.set(key, error.stored);
           await attempt(list.filter((key) => !named.includes(key)));
         } else {
           for (const key of list) await attempt([key]);
@@ -574,20 +600,26 @@ export function createOptimizerController({ els, services = {} }) {
     return result;
   }
 
-  // Refill the controls of `keys` from the server's `settings`. A key with an
-  // unsaved edit is skipped; a key whose control has focus is skipped too,
-  // and its value is shown when the user leaves the control.
+  // Refill the controls of `keys` from the server's `settings`.
   function rehydrateFromServer(settings, keys) {
-    const editing = keysBeingEdited();
+    refillFields(settings, keys.filter((key) => hasOwn(settings, key)).flatMap(settingsFields));
+  }
+
+  // A field with an unsaved edit is skipped; a field whose control has focus
+  // is skipped too, and its value is shown when the user leaves the control.
+  function refillFields(settings, fields) {
+    const editing = fieldsBeingEdited();
+    const form = deps.snapshotUI(els);
+    const unsaved = new Set([...dirtyKeys.keys()].flatMap((key) => changedFields(form, key)));
     const refill = [];
-    for (const key of keys) {
-      if (!hasOwn(settings, key) || dirtyKeys.has(key)) continue;
-      if (editing.has(key)) {
-        pendingRefill.set(key, settings[key]);
+    for (const field of fields) {
+      if (unsaved.has(field)) continue;
+      if (editing.has(field)) {
+        pendingRefill.set(field, settings);
         continue;
       }
-      pendingRefill.delete(key);
-      refill.push(key);
+      pendingRefill.delete(field);
+      refill.push(field);
     }
     if (refill.length === 0) return;
     deps.hydrateSettingsKeys(els, settings, refill);
