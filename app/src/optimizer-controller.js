@@ -23,6 +23,10 @@ import {
 // How often a visible page looks for a new plan.
 const PLAN_CHECK_INTERVAL_MS = 60_000;
 
+// A plan that lies further ahead of the server's clock than this was made
+// before that clock was set back.
+const MAX_PLAN_AHEAD_MS = 60_000;
+
 // True when a server error message is about `key` ("dischargeEfficiency_percent
 // must be …", "cvPhase.thresholds[0].soc_percent …").
 function messageNamesSetting(message, key) {
@@ -355,11 +359,15 @@ export function createOptimizerController({ els, services = {} }) {
     refreshPlanStatus();
   }
 
-  // The server can send a plan just before its car preview is ready: that
-  // preview then comes with the same `computedAtMs`.
+  // Never an older plan over a newer one, unless the server's clock was set
+  // back: by that clock the plan on screen then comes from the future, and it
+  // would hold back every new plan until the clock has caught up with it.
   function isNewPlan({ computedAtMs, evPreview }) {
-    return computedAtMs > planComputedAtMs
-      || (computedAtMs === planComputedAtMs && (evPreview?.computedAtMs ?? null) !== planPreviewAtMs);
+    // The server can send a plan just before its car preview is ready: that
+    // preview then comes with the same `computedAtMs`.
+    if (computedAtMs === planComputedAtMs) return (evPreview?.computedAtMs ?? null) !== planPreviewAtMs;
+    const clockSetBack = planComputedAtMs - serverNowMs() > MAX_PLAN_AHEAD_MS;
+    return computedAtMs > (clockSetBack ? -Infinity : planComputedAtMs);
   }
 
   // Drawing a plan replaces its text, and with it a selection somebody made to copy it.

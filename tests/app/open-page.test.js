@@ -413,6 +413,32 @@ describe('an open page', () => {
     expect(asked('GET /status')).toBe(0);
   });
 
+  it('goes on showing new plans when the clock of the server is set back', async () => {
+    await openPage();
+    server.clockAheadMs = -60 * MINUTE;
+    for (let i = 1; i <= 4; i++) {
+      await pass(4 * MINUTE);
+      server.plan = makePlan({ soc: 40 + i, computedAtMs: serverNow() });
+      await pass(MINUTE);
+      expect($('#plan-soc-now').textContent).toBe(String(40 + i));
+    }
+    await pass(4 * MINUTE); // and the age is right again
+    expect([$('#status').textContent, statusColor()]).toEqual(['Plan loaded (5 min ago)', 'emerald']);
+  });
+
+  it.each([['behind', 7], ['ahead', -7]])('tells the age by the clock of the server, and never shows an older plan, on a tablet that is hours %s', async (_name, hours) => {
+    server.clockAheadMs = hours * 60 * MINUTE;
+    server.plan = makePlan({ soc: 45, computedAtMs: serverNow() - 3 * MINUTE });
+    await openPage();
+    expect($('#status').textContent).toBe('Plan loaded (3 min ago)');
+    server.plan = makePlan({ soc: 99, computedAtMs: serverNow() - 10 * MINUTE });
+    await pass(6 * MINUTE);
+    expect($('#plan-soc-now').textContent).toBe('45');
+    expect([$('#status').textContent, statusColor()]).toEqual(['Plan loaded (9 min ago)', 'emerald']);
+    await pass(2 * MINUTE);
+    expect([$('#status').textContent, statusColor()]).toEqual(['Plan loaded (11 min ago)', 'amber']);
+  });
+
   it('does not pile up timers, listeners or charts over a day of new plans', async () => {
     await openPage();
     const count = () => ({ timers: vi.getTimerCount(), listeners: listeners.length, charts: FakeChart.open.size, nodes: document.querySelectorAll('*').length });

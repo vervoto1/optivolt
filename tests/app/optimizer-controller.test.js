@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
+import { syncServerClock } from '../../app/src/server-clock.js';
 
 function checkbox(checked = false) {
   const input = document.createElement('input');
@@ -820,6 +821,7 @@ describe('optimizer controller — an open page follows the server', () => {
   afterEach(() => {
     removeListeners();
     getSelection().removeAllRanges();
+    syncServerClock(undefined);
     vi.useRealTimers();
   });
 
@@ -1019,6 +1021,24 @@ describe('optimizer controller — an open page follows the server', () => {
     await controller.persistConfig();
     await vi.advanceTimersByTimeAsync(2 * MINUTE);
     expect(status(els)).toEqual(['Error: not sent', 'red']);
+  });
+
+  it('lets a plan on screen hold back others until it lies more than a minute in the future of the server', async () => {
+    const { services } = await openPage();
+    const setServerBack = (ms) => syncServerClock(new Date(Date.now() - ms).toUTCString()); // reads half a second later
+    const nextCheck = async (answer) => {
+      services.fetchLastPlan.mockResolvedValue(answer);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      return services.renderTable.mock.calls.length;
+    };
+    setServerBack(2 * MINUTE);
+    expect(await nextCheck(plan(NOW - 1))).toBe(0); // the plan on screen lies 59.5 s ahead
+
+    setServerBack(60 * MINUTE);
+    expect(await nextCheck(plan(NOW))).toBe(0); // the same plan again
+    expect(await nextCheck(plan(undefined))).toBe(0);
+    expect(await nextCheck(plan(NOW - 56 * MINUTE))).toBe(1);
+    expect(await nextCheck(plan(NOW - 57 * MINUTE))).toBe(1); // older than the one now on screen
   });
 
   it('leaves the message of another part of the page alone until that part lets go', async () => {
