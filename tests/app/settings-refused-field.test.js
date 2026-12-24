@@ -205,6 +205,15 @@ describe('thresholds that belong together', () => {
   });
 });
 
+it('a refused number of another block holds back that block, as before', async () => {
+  const before = structuredClone(server.settings);
+  page.edit('shoreOptMaxShoreA', '');
+  page.edit('shoreOptTickMs', '4000');
+  await page.save();
+  expect(server.settings).toEqual(before);
+  expect(page.bar()).toBe('Settings not saved: shoreOptimizer.maxShoreA (0) must be above shoreOptimizer.minShoreA (0)');
+});
+
 it('a refusal that names no field holds back the block, as before', async () => {
   server.on = ({ method }) => (method === 'POST' ? { ok: false, status: 400, headers: new Headers(), text: async () => '{"error":"refused by the test"}' } : undefined);
   page.edit('bccReduce', '3.51');

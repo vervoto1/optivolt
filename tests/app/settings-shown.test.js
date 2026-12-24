@@ -139,6 +139,20 @@ describe('an edit that the form reads as the value it already had', () => {
     expect(page.bar()).toBe('Settings not saved: Failed to fetch');
   });
 
+  it('shows the number that was saved after it, also when the server does not say what it stored', async () => {
+    const page = openPage(server, { doc: document });
+    focus(page.els.autoCalcInterval);
+    page.edit('autoCalcInterval', '0');
+    await page.save();
+    server.on = ({ method }) => (method === 'POST' ? { ok: true, status: 200, headers: new Headers(), text: async () => '{}' } : undefined);
+    page.edit('autoCalcInterval', '05');
+    await page.save();
+    expect(server.posts()).toHaveLength(1);
+    page.els.autoCalcInterval.blur();
+    await afterFocusMoved();
+    expect(Number(page.els.autoCalcInterval.value)).toBe(5);
+  });
+
   it('leaves the rest of the page as it is', async () => {
     const page = openPage(server);
     const hint = page.els.evChargingSpeedHint.textContent;

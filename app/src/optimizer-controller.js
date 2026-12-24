@@ -565,7 +565,7 @@ export function createOptimizerController({ els, services = {} }) {
       // whose fields were all set back: nothing to send.
       else dirtyKeys.delete(key);
     }
-    showUnchangedAgain(form, new Set([...fields.values()].flat()));
+    showUnchangedAgain(form);
     if (keys.length === 0) return null;
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
@@ -587,13 +587,12 @@ export function createOptimizerController({ els, services = {} }) {
 
   // An edited field that the form reads as the value it showed before (0 typed
   // where the minimum is 5) is not saved, so no answer will correct it: show
-  // the stored value again.
-  function showUnchangedAgain(form, changed) {
-    const unchanged = [...editedFields].filter((field) => !changed.has(field));
-    editedFields.clear();
-    for (const field of unchanged) {
+  // the stored value again. refillFields leaves a changed field alone.
+  function showUnchangedAgain(form) {
+    for (const field of editedFields) {
       refillFields(pendingRefill.get(field) ?? shownValues(els).withShown(form, field), [field]);
     }
+    editedFields.clear();
   }
 
   // POST `keys` as one patch. When the server rejects it (400), save what it
