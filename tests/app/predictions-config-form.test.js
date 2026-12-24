@@ -548,8 +548,7 @@ describe('prediction config form', () => {
       const lookback = document.getElementById('pred-active-lookback');
       lookback.value = '26';
       lookback.dispatchEvent(new Event('input', { bubbles: true }));
-      vi.advanceTimersByTime(600);
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(600);
 
       expect(savePredictionConfig.mock.calls[0][0].historicalPredictor).toMatchObject({
         sensor: 'Load', lookbackWeeks: 26,
@@ -560,8 +559,7 @@ describe('prediction config form', () => {
       const pvLon = document.getElementById('pred-pv-lon');
       pvLon.value = '4.4';
       pvLon.dispatchEvent(new Event('input', { bubbles: true }));
-      vi.advanceTimersByTime(600);
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(600);
 
       expect(savePredictionConfig).toHaveBeenCalledTimes(2);
       expect(savePredictionConfig.mock.calls[1][0]).not.toHaveProperty('historicalPredictor');
@@ -803,12 +801,10 @@ describe('temperature predictor fields (opt-in)', () => {
       const lookback = document.getElementById('pred-active-lookback');
       lookback.value = '6';
       lookback.dispatchEvent(new Event('change', { bubbles: true }));
-      api.fetchPredictionConfig.mockClear();
       api.savePredictionConfig.mockResolvedValue({});
 
       await form.useTemperatureRow(row);
 
-      expect(api.fetchPredictionConfig).not.toHaveBeenCalled();
       expect(api.savePredictionConfig.mock.calls[0][0].historicalPredictor).toEqual({ ...hp, lookbackWeeks: 6 });
     });
 

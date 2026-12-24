@@ -61,6 +61,57 @@ describe('the car alarm', () => {
     expect(services()).toEqual(['persistent_notification/create', 'notify/phone', 'persistent_notification/dismiss', 'persistent_notification/create', 'notify/phone']);
   });
 
+  describe('when it turns out to be the other case', () => {
+    const OTHER = { title: 'OptiVolt: the car does not start charging', message: 'It refuses.' };
+
+    it('the notification gets the other text, once, and the phone does not buzz again', async () => {
+      for (const news of [NEWS, NEWS, OTHER, OTHER, null, OTHER, NEWS, null, NEWS]) await updateEvAlarm(settings(), news);
+      expect(calls).toEqual([
+        ['persistent_notification/create', { ...NEWS, ...ID }],
+        ['notify/phone', NEWS],
+        ['persistent_notification/create', { ...OTHER, ...ID }],
+        ['persistent_notification/create', { ...NEWS, ...ID }],
+      ]);
+      await updateEvAlarm(settings(), 'over');
+      expect(calls.slice(4)).toEqual([['persistent_notification/dismiss', ID]]);
+    });
+
+    it('other numbers in the same case are no reason for a new text', async () => {
+      await updateEvAlarm(settings(), NEWS);
+      await updateEvAlarm(settings(), { ...NEWS, message: 'It stopped, at 41 %.' });
+      expect(calls.length).toBe(2);
+    });
+
+    it('the phone gets the text of now when its message had not been sent yet', async () => {
+      answer = (service) => { if (service === 'notify/phone') throw new TypeError('fetch failed'); return { ok: true }; };
+      await updateEvAlarm(settings(), NEWS);
+      answer = () => ({ ok: true });
+      calls = [];
+      for (let i = 0; i < 3; i++) await updateEvAlarm(settings(), OTHER);
+      expect(calls).toEqual([['persistent_notification/create', { ...OTHER, ...ID }], ['notify/phone', OTHER]]);
+    });
+
+    it('while Home Assistant is still busy with the first: that text is not sent to the phone any more', async () => {
+      let create;
+      answer = (service) => (service.endsWith('create') && !create ? new Promise((resolve) => { create = () => resolve({ ok: true }); }) : { ok: true });
+      const running = updateEvAlarm(settings(), NEWS);
+      await vi.waitFor(() => expect(create).toBeDefined());
+      await updateEvAlarm(settings(), OTHER);
+      create();
+      await running;
+      calls = [];
+      for (let i = 0; i < 3; i++) await updateEvAlarm(settings(), OTHER);
+      expect(calls).toEqual([['persistent_notification/create', { ...OTHER, ...ID }], ['notify/phone', OTHER]]);
+    });
+
+    it('the phone does not buzz again after a restart either', async () => {
+      await updateEvAlarm(settings(), NEWS);
+      await boot();
+      await updateEvAlarm(settings(), OTHER);
+      expect(services().slice(2)).toEqual(['persistent_notification/create']);
+    });
+  });
+
   it('needs no phone', async () => {
     await updateEvAlarm(settings({ planAlarmNotifyService: '' }), NEWS);
     expect(services()).toEqual(['persistent_notification/create']);

@@ -1,9 +1,12 @@
 import { getJson, postJson } from "./client.js";
+import { isBlock } from "../form-save.js";
 import { syncServerClock } from "../server-clock.js";
 
 // --- Settings ---
-export async function fetchStoredSettings() {
+// Anything but an object counts as no settings: {} for showing them, an error with `strict`.
+export async function fetchStoredSettings({ strict = false } = {}) {
   const settings = await getJson("/settings");
+  if (strict && !isBlock(settings)) throw new Error("the server did not answer with its settings");
   /* v8 ignore start — settings returned as primitive/string is already a v8-ignore next */
   if (settings && typeof settings === "object") {
     return settings;
@@ -86,7 +89,12 @@ export const fetchShoreOptimizerStatus = () => getJson('/shore-optimizer/status'
 export const fetchBatteryStatus = () => getJson('/battery');
 
 // --- Predictions ---
-export const fetchPredictionConfig = () => getJson('/predictions/config');
+// An answer that is no config (a login page) must not pass for an empty one: the form and a save would go on with defaults.
+export async function fetchPredictionConfig() {
+  const config = await getJson('/predictions/config');
+  if (!isBlock(config)) throw new Error('the server did not answer with its prediction settings');
+  return config;
+}
 export const savePredictionConfig = (c) => postJson('/predictions/config', c);
 export const runValidation = () => postJson('/predictions/validate', {});
 export const fetchStrategyPredictions = (strategy) => postJson('/predictions/validate/strategy', strategy);

@@ -2,29 +2,34 @@ import {
   fetchCalibration,
   fetchPlanAccuracy,
   fetchStoredSettings,
-  saveStoredSettings,
   triggerCalibration,
 } from '../api/api.js';
 import { debounce } from '../utils.js';
-import { showSaveStatus } from '../save-status.js';
+import { createSettingsCard } from './settings-card.js';
 import { buildTimeAxisFromTimestamps, getBaseOptions, renderChart } from '../charts.js';
 import { createTooltipHandler, getChartAnimations, ttDivider, ttHeader, ttRow } from '../chart-tooltip.js';
 
+const CONTROLS = { enabled: 'adaptive-enabled', mode: 'adaptive-mode', minDataDays: 'adaptive-min-days' };
+
+const card = createSettingsCard({
+  key: 'adaptiveLearning',
+  label: 'adaptive learning',
+  defaults: { enabled: false, mode: 'suggest', minDataDays: 3 },
+  controls: CONTROLS,
+  read: () => ({
+    enabled: document.getElementById('adaptive-enabled')?.checked ?? false,
+    mode: document.getElementById('adaptive-mode')?.value ?? 'suggest',
+    minDataDays: parseInt(document.getElementById('adaptive-min-days')?.value, 10) || 3,
+  }),
+});
+
 export async function initAdaptiveLearning() {
   try {
-    const settings = await fetchStoredSettings();
-    const al = settings.adaptiveLearning ?? { enabled: false, mode: 'suggest', minDataDays: 3 };
+    card.fill(await fetchStoredSettings());
 
-    const enabledEl = document.getElementById('adaptive-enabled');
-    const modeEl = document.getElementById('adaptive-mode');
-    const minDaysEl = document.getElementById('adaptive-min-days');
-
-    if (enabledEl) enabledEl.checked = al.enabled;
-    if (modeEl) modeEl.value = al.mode || 'suggest';
-    if (minDaysEl) minDaysEl.value = al.minDataDays ?? 3;
-
-    const saveAdaptive = debounce(saveAdaptiveLearning, 600);
-    for (const el of [enabledEl, modeEl, minDaysEl]) {
+    const saveAdaptive = debounce(card.save, 600);
+    for (const id of Object.values(CONTROLS)) {
+      const el = document.getElementById(id);
       el?.addEventListener('input', saveAdaptive);
       el?.addEventListener('change', saveAdaptive);
     }
@@ -52,21 +57,6 @@ export async function initAdaptiveLearning() {
   }
 
   renderSocAccuracy();
-}
-
-async function saveAdaptiveLearning() {
-  const enabled = document.getElementById('adaptive-enabled')?.checked ?? false;
-  const mode = document.getElementById('adaptive-mode')?.value ?? 'suggest';
-  const minDataDays = parseInt(document.getElementById('adaptive-min-days')?.value, 10) || 3;
-
-  let error = null;
-  try {
-    await saveStoredSettings({ adaptiveLearning: { enabled, mode, minDataDays } });
-  } catch (err) {
-    console.warn('Failed to save adaptive learning settings:', err.message);
-    error = err.message;
-  }
-  showSaveStatus(document.getElementById('save-status'), 'adaptiveLearning', error);
 }
 
 async function renderSocAccuracy() {

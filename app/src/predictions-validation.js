@@ -32,10 +32,11 @@ export function initValidation({
   setComparisonStatus,
   getHighlights,
   assertCanSave,
+  saveForm = () => savePredictionConfig(readFormValues()), // a form that keeps no track of changes
 }) {
   const renderFn = renderHistoricalConfig ?? renderLoadConfig;
   const deps = {
-    readFormValues,
+    saveForm,
     renderHistoricalConfig: renderFn,
     useTemperatureRow,
     refreshPredictorFields,
@@ -100,7 +101,7 @@ function badge(label, tone) {
 }
 
 async function onRunValidation(deps) {
-  const { readFormValues, setComparisonStatus } = deps;
+  const { setComparisonStatus } = deps;
   const runBtn = document.getElementById('pred-run-validation');
   // v8 ignore next — null path of ternary (runBtn always present in jsdom) is untestable
   const originalText = runBtn ? runBtn.textContent : '';
@@ -115,8 +116,7 @@ async function onRunValidation(deps) {
 
     try {
       deps.assertCanSave?.();
-      const partial = readFormValues();
-      await savePredictionConfig(partial);
+      await deps.saveForm();
     } catch (err) {
       setComparisonStatus(`Save failed: ${err.message}`, true);
       return;
@@ -266,7 +266,7 @@ function renderMetricsTable(results, sensorName, deps) {
 
 async function onUseConfig(row, deps) {
   if (isTemperatureRow(row)) return onUseTemperatureRow(row, deps);
-  const { readFormValues, renderHistoricalConfig, setComparisonStatus } = deps;
+  const { renderHistoricalConfig, setComparisonStatus } = deps;
   const historicalPredictor = {
     sensor: row.sensor,
     lookbackWeeks: row.lookbackWeeks,
@@ -281,8 +281,8 @@ async function onUseConfig(row, deps) {
     if (activeTypeEl) activeTypeEl.value = 'historical';
     // Setting .value fires no change event: hide the temperature fields too.
     deps.refreshPredictorFields?.();
-    const partial = readFormValues();
-    await savePredictionConfig(partial);
+    // The row is chosen as a whole, also what the form showed already.
+    await deps.saveForm(['activeType', ...Object.keys(historicalPredictor).map((name) => `historicalPredictor.${name}`)]);
     setComparisonStatus(`Active config updated: ${row.sensor} / ${row.lookbackWeeks}w / ${row.dayFilter} / ${row.aggregation}`);
     rerenderTable(deps);
   } catch (err) {

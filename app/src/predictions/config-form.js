@@ -1,4 +1,5 @@
 import { fetchPredictionConfig, savePredictionConfig } from '../api/api.js';
+import { createFormSave, notSent, putChanges } from '../form-save.js';
 import { debounce } from '../utils.js';
 import { initValidation, rerenderTable } from '../predictions-validation.js';
 import { getLastAutoSelectRun, initAutoSelect } from './auto-select.js';
@@ -10,6 +11,32 @@ const STRATEGY_FIELD_IDS = ['pred-active-sensor', 'pred-active-lookback', 'pred-
 
 /** Form fields of the opt-in temperature predictor (its sensor is the shared Sensor select). */
 const TEMPERATURE_FIELD_IDS = ['pred-temp-lookback', 'pred-temp-bins', 'pred-temp-filter'];
+
+/** Each field of the prediction config that the form owns, with the control that shows it. */
+const CONTROLS = {
+  sensors: 'pred-sensors',
+  derived: 'pred-derived',
+  activeType: 'pred-active-type',
+  'historicalPredictor.sensor': 'pred-active-sensor',
+  'historicalPredictor.lookbackWeeks': 'pred-active-lookback',
+  'historicalPredictor.dayFilter': 'pred-active-filter',
+  'historicalPredictor.aggregation': 'pred-active-agg',
+  'fixedPredictor.load_W': 'pred-fixed-load-w',
+  'temperaturePredictor.sensor': 'pred-active-sensor',
+  'temperaturePredictor.lookbackWeeks': 'pred-temp-lookback',
+  'temperaturePredictor.dayFilter': 'pred-temp-filter',
+  'temperaturePredictor.bins': 'pred-temp-bins',
+  'pvConfig.pvSensor': 'pred-pv-sensor',
+  'pvConfig.latitude': 'pred-pv-lat',
+  'pvConfig.longitude': 'pred-pv-lon',
+  'pvConfig.historyDays': 'pred-pv-history',
+  'pvConfig.pvMode': 'pred-pv-mode',
+  'pvConfig.pvModel': 'pred-pv-model',
+};
+const fieldsOfBlock = (key) => Object.keys(CONTROLS).filter((field) => field.startsWith(`${key}.`));
+const isStrategyField = (field) => field.startsWith('historicalPredictor.');
+/** The strategy without its sensor, which the auto-selector never changes. */
+const CHOSEN_BY_AUTO_SELECT = fieldsOfBlock('historicalPredictor').filter((field) => !field.endsWith('.sensor'));
 
 /** Form defaults for a temperature predictor the server has not stored yet. */
 const TEMPERATURE_DEFAULTS = { lookbackWeeks: 4, dayFilter: 'all', bins: 3 };
@@ -25,14 +52,19 @@ let temperatureInUse = false;
 /**
  * True once the user has changed a strategy field since the last hydrate/save.
  *
- * The form hydrates once per page load, but the auto-selector rewrites
- * `historicalPredictor` server-side on its own schedule. A dashboard tab left
- * open across a run therefore holds a stale strategy, and because every
- * predictions field triggers a debounced whole-config save, editing an
- * unrelated field would push that stale strategy back and silently revert the
- * switch. Only send the strategy when the user actually chose it.
+ * The auto-selector rewrites `historicalPredictor` server-side on its own
+ * schedule. Only send the strategy when the user actually chose it.
  */
 let strategyDirty = false;
+
+/** Saves only what was changed on this page, into the config as it is stored then (see form-save.js). */
+const formSave = createFormSave({
+  controls: CONTROLS,
+  read: readPredictionFormValues,
+  fill: fillPredictionForm,
+  send: sendPredictionForm,
+  edited: (field) => strategyDirty || !isStrategyField(field),
+});
 
 function markStrategyDirty() {
   strategyDirty = true;
@@ -66,14 +98,38 @@ export function isPredictionFormHydrated() {
 }
 
 export function applyPredictionConfigToForm(config) {
-  setVal('pred-sensors', config.sensors ? JSON.stringify(config.sensors, null, 2) : '');
-  setVal('pred-derived', config.derived ? JSON.stringify(config.derived, null, 2) : '');
+  temperatureInUse = false;
+  fillPredictionForm(config, Object.keys(CONTROLS));
+  formSave.filled(config);
+  // The form now mirrors the server, so nothing local is pending.
+  strategyDirty = false;
+  formHydrated = true;
+}
 
+/** Show `fields` of a stored config. */
+function fillPredictionForm(config, fields) {
+  const ids = new Set(fields.map((field) => CONTROLS[field]));
+  const set = (id, value) => { if (ids.has(id)) setVal(id, value); };
+  set('pred-sensors', config.sensors ? JSON.stringify(config.sensors, null, 2) : '');
+  set('pred-derived', config.derived ? JSON.stringify(config.derived, null, 2) : '');
+  if (ids.has('pred-sensors') || ids.has('pred-derived')) fillSensorSelects(config);
+
+  set('pred-active-type', config.activeType ?? 'historical');
+  set('pred-fixed-load-w', config.fixedPredictor?.load_W ?? '');
+  renderHistoricalConfig(config.historicalPredictor ?? null, set);
+  temperatureInUse ||= !!config.temperaturePredictor;
+  renderTemperatureConfig(config.temperaturePredictor ?? TEMPERATURE_DEFAULTS, set);
+  renderPvConfig(config.pvConfig ?? null, set);
+  updatePredictorFieldVisibility();
+}
+
+function fillSensorSelects(config) {
   const allSensors = [...(config.sensors || []), ...(config.derived || [])];
 
   for (const selectId of ['pred-active-sensor', 'pred-pv-sensor']) {
     const select = document.getElementById(selectId);
     if (!select) continue;
+    const chosen = select.value;
     select.innerHTML = '<option value="" disabled selected>Select a sensor…</option>';
     for (const s of allSensors) {
       const opt = document.createElement('option');
@@ -81,18 +137,8 @@ export function applyPredictionConfigToForm(config) {
       opt.value = opt.textContent;
       select.appendChild(opt);
     }
+    select.value = chosen;
   }
-
-  setVal('pred-active-type', config.activeType ?? 'historical');
-  setVal('pred-fixed-load-w', config.fixedPredictor?.load_W ?? '');
-  renderHistoricalConfig(config.historicalPredictor ?? null);
-  temperatureInUse = !!config.temperaturePredictor;
-  renderTemperatureConfig(config.temperaturePredictor ?? TEMPERATURE_DEFAULTS);
-  renderPvConfig(config.pvConfig ?? null);
-  updatePredictorFieldVisibility();
-  // The form now mirrors the server, so nothing local is pending.
-  strategyDirty = false;
-  formHydrated = true;
 }
 
 export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastResolutionChange }) {
@@ -119,7 +165,7 @@ export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastReso
     ?.addEventListener('change', updatePredictorFieldVisibility);
 
   const validationDeps = {
-    readFormValues: readPredictionFormValues,
+    saveForm: savePredictionFormToServer,
     assertCanSave: assertPredictionFormHydrated,
     renderHistoricalConfig,
     useTemperatureRow,
@@ -151,12 +197,12 @@ export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastReso
     onApplied: () => rerenderTable(validationDeps),
     onRunComplete: (run) => {
       // In auto mode the run may have just rewritten historicalPredictor
-      // server-side; pull it into the form so the display matches and the next
-      // save does not carry the pre-switch strategy.
+      // server-side; pull it into the form so the display matches.
       if (run?.action === 'applied' && run.best) {
         const { lookbackWeeks, dayFilter, aggregation } = run.best;
         // Keep the form's sensor: the selector never moves between sensors.
         renderHistoricalConfig({ sensor: getVal('pred-active-sensor'), lookbackWeeks, dayFilter, aggregation });
+        formSave.filled({ historicalPredictor: run.best }, CHOSEN_BY_AUTO_SELECT);
         strategyDirty = false;
       }
       rerenderTable(validationDeps);
@@ -200,9 +246,7 @@ export async function applyStrategyToForm({ lookbackWeeks, dayFilter, aggregatio
   renderHistoricalConfig({ ...current, ...strategy });
   setVal('pred-active-type', 'historical');
   updatePredictorFieldVisibility();
-  // An explicit user choice, so this save must carry the strategy.
-  markStrategyDirty();
-  await savePredictionFormToServer();
+  await savePredictionFormToServer(['activeType', ...CHOSEN_BY_AUTO_SELECT]);
   setComparisonStatus(`Active config updated: ${formatStrategy(strategy)}`);
 }
 
@@ -221,29 +265,28 @@ export function applyTemperatureRow({ sensor, lookbackWeeks, dayFilter, bins }) 
 }
 
 /**
- * Apply a temperature row and save it (the Use button). Unlike a plain form
- * save this does not push the form's possibly stale historical strategy: the
- * auto-selector may have rewritten `historicalPredictor` server-side since
- * the page loaded, and a whole-form save would quietly revert that. Unless
- * the user edited the strategy fields here, `historicalPredictor` is sent
- * only when the row moves the fallback to another sensor, and then as the
- * stored strategy with just the sensor changed. The form's strategy fields
- * are refreshed from the stored one either way.
+ * Apply a temperature row and save it (the Use button). Unless the user edited
+ * the strategy fields here, `historicalPredictor` is sent only when the row
+ * moves the fallback to another sensor, and then as the stored strategy with
+ * just the sensor changed. The form's strategy fields are refreshed from the
+ * stored one either way: the auto-selector may have rewritten it since the
+ * page loaded.
  */
 export async function useTemperatureRow(row) {
   assertPredictionFormHydrated();
-  // Read before touching the form, so a failed read leaves it as it was.
-  const stored = strategyDirty ? null : (await fetchPredictionConfig()).historicalPredictor ?? null;
-  applyTemperatureRow(row);
-  const partial = readPredictionFormValues();
-  if (stored) {
-    const fallback = { ...stored, sensor: row.sensor };
-    renderHistoricalConfig(fallback);
-    if (stored.sensor === row.sensor) delete partial.historicalPredictor;
-    else partial.historicalPredictor = fallback;
-  }
-  await savePredictionConfig(partial);
-  strategyDirty = false;
+  await formSave.save(async () => {
+    // Read before touching the form, so a failed read leaves it as it was.
+    const stored = await fetchPredictionConfig();
+    const fallback = stored.historicalPredictor;
+    if (fallback && !strategyDirty) {
+      renderHistoricalConfig(fallback);
+      formSave.filled(stored, fieldsOfBlock('historicalPredictor'));
+      strategyDirty = fallback.sensor !== row.sensor;
+    }
+    applyTemperatureRow(row);
+    formSave.choose(['activeType', ...fieldsOfBlock('temperaturePredictor')]);
+    return stored;
+  });
 }
 
 function markTemperatureInUse() {
@@ -255,14 +298,34 @@ function assertPredictionFormHydrated() {
   if (!formHydrated) throw new Error(NOT_HYDRATED_MESSAGE);
 }
 
-export async function savePredictionFormToServer() {
+/** Save the form. `chosen` names fields to save even if the form showed them already (see form-save.js). */
+export async function savePredictionFormToServer(chosen = []) {
   assertPredictionFormHydrated();
-  const partial = readPredictionFormValues();
+  strategyDirty ||= chosen.some(isStrategyField);
+  formSave.choose(chosen);
+  await formSave.save();
+}
+
+/** `ready`: what is stored, when it was read already. */
+async function sendPredictionForm(form, changed, ready) {
+  const partial = { ...form };
   // Omitting the key leaves the server's stored value alone: POST
   // /predictions/config merges `{ ...prev, ...body }`.
-  if (!strategyDirty) delete partial.historicalPredictor;
-  await savePredictionConfig(partial);
-  strategyDirty = false;
+  const withStrategy = changed.some(isStrategyField);
+  if (!withStrategy) delete partial.historicalPredictor;
+  strategyDirty = false; // an edit from here on is for the next save
+  try {
+    let stored = ready;
+    try {
+      stored ??= await fetchPredictionConfig();
+    } catch (err) {
+      throw notSent(err);
+    }
+    return (await savePredictionConfig(putChanges(stored, partial, changed)))?.config;
+  } catch (err) {
+    strategyDirty ||= withStrategy;
+    throw err;
+  }
 }
 
 /**
@@ -349,29 +412,29 @@ function updatePredictorFieldVisibility() {
   document.getElementById('pred-temperature-fields')?.classList.toggle('hidden', type !== 'temperature');
 }
 
-function renderTemperatureConfig(temperaturePredictor) {
-  setVal('pred-temp-lookback', temperaturePredictor.lookbackWeeks ?? TEMPERATURE_DEFAULTS.lookbackWeeks);
-  setVal('pred-temp-filter', temperaturePredictor.dayFilter ?? TEMPERATURE_DEFAULTS.dayFilter);
-  setVal('pred-temp-bins', temperaturePredictor.bins ?? TEMPERATURE_DEFAULTS.bins);
+function renderTemperatureConfig(temperaturePredictor, set = setVal) {
+  set('pred-temp-lookback', temperaturePredictor.lookbackWeeks ?? TEMPERATURE_DEFAULTS.lookbackWeeks);
+  set('pred-temp-filter', temperaturePredictor.dayFilter ?? TEMPERATURE_DEFAULTS.dayFilter);
+  set('pred-temp-bins', temperaturePredictor.bins ?? TEMPERATURE_DEFAULTS.bins);
 }
 
-function renderHistoricalConfig(historicalPredictor) {
+function renderHistoricalConfig(historicalPredictor, set = setVal) {
   if (!historicalPredictor) return;
-  setVal('pred-active-sensor', historicalPredictor.sensor ?? '');
-  setVal('pred-active-lookback', historicalPredictor.lookbackWeeks ?? '');
-  setVal('pred-active-filter', historicalPredictor.dayFilter ?? '');
-  setVal('pred-active-agg', historicalPredictor.aggregation ?? '');
+  set('pred-active-sensor', historicalPredictor.sensor ?? '');
+  set('pred-active-lookback', historicalPredictor.lookbackWeeks ?? '');
+  set('pred-active-filter', historicalPredictor.dayFilter ?? '');
+  set('pred-active-agg', historicalPredictor.aggregation ?? '');
 }
 
-function renderPvConfig(pvConfig) {
+function renderPvConfig(pvConfig, set) {
   if (!pvConfig) return;
-  setVal('pred-pv-sensor', pvConfig.pvSensor ?? '');
-  setVal('pred-pv-lat', pvConfig.latitude ?? '');
-  setVal('pred-pv-lon', pvConfig.longitude ?? '');
-  setVal('pred-pv-history', pvConfig.historyDays ?? 14);
+  set('pred-pv-sensor', pvConfig.pvSensor ?? '');
+  set('pred-pv-lat', pvConfig.latitude ?? '');
+  set('pred-pv-lon', pvConfig.longitude ?? '');
+  set('pred-pv-history', pvConfig.historyDays ?? 14);
   const pvMode = pvConfig.pvMode ?? (pvConfig.forecastResolution === 15 ? 'hybrid' : 'hourly'); // fall back for legacy forecastResolution field
-  setVal('pred-pv-mode', pvMode);
-  setVal('pred-pv-model', pvConfig.pvModel ?? 'clearSkyRatio');
+  set('pred-pv-mode', pvMode);
+  set('pred-pv-model', pvConfig.pvModel ?? 'clearSkyRatio');
 }
 
 /** `isError`: true for red, 'warning' for amber (a result with caveats, not a failure). */

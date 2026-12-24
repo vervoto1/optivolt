@@ -8,17 +8,28 @@
  * incumbent for the next run.
  */
 
-import { fetchAutoSelect, fetchStoredSettings, runAutoSelect, saveStoredSettings } from '../api/api.js';
+import { fetchAutoSelect, fetchStoredSettings, runAutoSelect } from '../api/api.js';
 import { debounce } from '../utils.js';
-import { showSaveStatus } from '../save-status.js';
 import { formatStrategy, isSameStrategy } from './strategy.js';
 import { setRunButtonsDisabled } from './run-buttons.js';
+import { createSettingsCard } from './settings-card.js';
 
 export { formatStrategy, isSameStrategy };
 
 /** Mirrors DEFAULT_AUTO_SELECT_CONFIG on the server (api/services/prediction-auto-select.ts). */
 const DEFAULTS = { enabled: false, mode: 'suggest', time: '03:30', metric: 'mae', minImprovement_percent: 10, windowDays: 28 };
-const FIELD_IDS = ['autosel-enabled', 'autosel-mode', 'autosel-time', 'autosel-metric', 'autosel-min-improvement', 'autosel-window-days'];
+const CONTROLS = {
+  enabled: 'autosel-enabled',
+  mode: 'autosel-mode',
+  time: 'autosel-time',
+  metric: 'autosel-metric',
+  minImprovement_percent: 'autosel-min-improvement',
+  windowDays: 'autosel-window-days',
+};
+
+const card = createSettingsCard({
+  key: 'predictionAutoSelect', label: 'auto-select', defaults: DEFAULTS, controls: CONTROLS, read: readAutoSelectForm,
+});
 
 const OUTCOME_CLASSES = {
   neutral: 'text-sm font-medium text-ink-soft dark:text-slate-400',
@@ -48,23 +59,17 @@ export function formatRelativeTime(iso, nowMs = Date.now()) {
 export async function initAutoSelect({ applyStrategy, getCurrentStrategy, onRunComplete, onApplied } = {}) {
   deps = { applyStrategy, getCurrentStrategy, onRunComplete, onApplied };
 
-  let cfg = DEFAULTS;
+  let settings = null;
   try {
-    const settings = await fetchStoredSettings();
-    cfg = { ...DEFAULTS, ...(settings?.predictionAutoSelect ?? {}) };
+    settings = await fetchStoredSettings();
   } catch (err) {
     console.warn('Failed to load auto-select settings:', err.message);
   }
   // The markup carries no values of its own, so the defaults must land even when the fetch failed.
-  setChecked('autosel-enabled', cfg.enabled);
-  setVal('autosel-mode', cfg.mode);
-  setVal('autosel-time', cfg.time);
-  setVal('autosel-metric', cfg.metric);
-  setVal('autosel-min-improvement', cfg.minImprovement_percent);
-  setVal('autosel-window-days', cfg.windowDays);
+  card.fill(settings);
 
-  const save = debounce(saveAutoSelectSettings, 600);
-  for (const id of FIELD_IDS) {
+  const save = debounce(card.save, 600);
+  for (const id of Object.values(CONTROLS)) {
     const el = document.getElementById(id);
     el?.addEventListener('input', save);
     el?.addEventListener('change', save);
@@ -85,17 +90,6 @@ export function readAutoSelectForm() {
     minImprovement_percent: numberOr(getVal('autosel-min-improvement'), DEFAULTS.minImprovement_percent),
     windowDays: numberOr(getVal('autosel-window-days'), DEFAULTS.windowDays),
   };
-}
-
-async function saveAutoSelectSettings() {
-  let error = null;
-  try {
-    await saveStoredSettings({ predictionAutoSelect: readAutoSelectForm() });
-  } catch (err) {
-    console.warn('Failed to save auto-select settings:', err.message);
-    error = err.message;
-  }
-  showSaveStatus(document.getElementById('save-status'), 'predictionAutoSelect', error);
 }
 
 export async function refreshAutoSelectStatus() {
@@ -254,16 +248,6 @@ function numberOr(raw, fallback) {
 function setEl(id, text) {
   const el = document.getElementById(id);
   if (el) el.textContent = text;
-}
-
-function setVal(id, value) {
-  const el = document.getElementById(id);
-  if (el) el.value = value;
-}
-
-function setChecked(id, value) {
-  const el = document.getElementById(id);
-  if (el) el.checked = !!value;
 }
 
 function getVal(id) {
