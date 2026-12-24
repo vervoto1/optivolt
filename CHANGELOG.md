@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.96 - 2026-12-24
+
+**After the update**
+
+- **Reload every open OptiVolt page once,** also on a wall panel. A page that was opened before the update still runs the old code, and can still put old values back.
+- **Nothing to set.** The commands to the car and their times stay exactly the same.
+
+**Page**
+
+- **A page that was open before no longer undoes a setting that was changed elsewhere.** Many settings are saved in groups, such as the charge limiter, automatic planning or the multi-day horizon. When you changed one of them on your phone, and then another one of the same group on a tablet that was open since before, the tablet sent the whole group with its old values. The first change was gone. In the worst case the charge limiter went from dry run back to live.
+  - **A save now changes only what you changed on that page.** Just before it, the page reads what is stored, and puts your change into that. This holds for every group on the Settings tab, for adaptive learning, for the automatic strategy selection and for the prediction settings.
+  - A field that you set back to what it was is no change. A list, such as the current levels, counts as one field.
+  - After the save, the page also shows what was changed elsewhere in that group. The field you are typing in follows when you leave it.
+  - If the stored settings can't be read, nothing is saved and the red bar says so. Your change is still there and goes with the next save.
+- **Run Comparison no longer brings back an old prediction strategy** that the automatic selection had replaced while the page was open. **Use** and **Apply suggestion** always store the strategy you chose.
+- **A balancing threshold in the wrong order is refused with a message,** as for the charge limiter. Until now the server silently raised the other threshold, which nobody had touched.
+
+**Car**
+
+- **Fewer messages for nothing about a car that does not start.** The message now comes only when six tries have failed and the last failed one was also at least 17 minutes after the first. A car that really refuses is still reported after about 18 minutes.
+  - Pressing Stop and Auto a few times while the car has just fallen asleep no longer gives a message. Each press starts the tries again, so six could fail within minutes, before Home Assistant had looked at the car.
+  - Failed tries of more than 12 hours ago no longer count, neither for the number nor for "since". Two nights on which the car had just fallen asleep don't add up any more.
+  - When the plan charges in short pieces, the message can come later than before: six tries can then fail within 17 minutes, and it waits for the first failed try after that, in the same piece or the next.
+- **The notification says what OptiVolt is really doing.** It could go on saying that OptiVolt tries every 5 minutes, while it had given up until the next planned block: a start was accepted, but the car did not charge, and the new starts failed too. The notification in Home Assistant now changes to the text about a car that has stopped charging. It works the other way round as well, when a car that had stopped refuses to start in the next block. The text changes only when the case changes, and your phone gets one message per problem, as before.
+- The README now says that there is no message while the switch still shows an old "on" from before the car fell asleep.
+
 ## 0.7.95 - 2026-12-24
 
 **After the update**
