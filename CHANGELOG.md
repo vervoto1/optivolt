@@ -22,8 +22,8 @@
   - While there is no new plan, the server answers with an empty "not changed" instead of 300 kB.
   - This only shows. It never starts a calculation, never writes to the inverter and never saves a setting.
 - **The age of the plan counts on,** also when the server can't be reached, and turns amber when the plan is older than two planning intervals (10 minutes if you plan every 5). It follows the server's clock, so a tablet with a wrong clock shows the right age.
-- **What you are doing on the page stays as it is when a new plan arrives:** what you type, changes that are not saved yet, an open list, the scroll position (also when the first rows of the table have passed), series you switched off in a chart, and an open tooltip, which then shows the new values. While you have text of the plan selected, the page waits with the new plan.
-- **An error stays on the status line until its reason is gone:** "Settings not saved" until the settings are saved, the error of a calculation until a plan made after it, and a VRM error until the next refresh from VRM that works.
+- **What you are doing on the page stays as it is when a new plan arrives:** what you type, changes that are not saved yet, an open list, the scroll position (also when the first rows of the table have passed), series you switched off in a chart (also when a plan in between does not have them), and an open tooltip, which then shows the new values. Only the box behind the small "i" at a negative sell price closes. While you have text of the plan selected, the page waits with the new plan.
+- **An error stays on the status line until its reason is gone:** "Settings not saved" until the settings are saved, the error of a calculation until a plan made after it, and a VRM error until the next refresh from VRM that works. The error of a calculation that also had to send its plan to the inverter stays longer: until a plan has reached the inverter after it, or a calculation on this page works.
 - **The switch for battery rebalancing follows the server.** When a rebalance has ended, an open page no longer shows it as on.
 
 **Multi-day horizon**
