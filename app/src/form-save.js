@@ -25,12 +25,54 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** Whether `field` has the same value in two configs. */
 export const isSameField = (a, b, field) => same(readField(a, field), readField(b, field));
 
-// A number field or a list (`data-number-list`) with nothing in it. A browser also calls a number
-// field empty while it holds no number yet, such as a minus sign. That is no value, but somebody who
-// is about to type one: it is never saved, whoever reads the form gets what is stored (see textOf),
-// and the field shows that again once the person leaves it.
-export const isEmptyNumber = (control) =>
-  !!control?.matches?.('input[type="number"], [data-number-list]') && !/[^\s,]/.test(control.value);
+// A number field, or a list of numbers (`data-number-list`).
+const isNumberField = (control) => !!control?.matches?.('input[type="number"], [data-number-list]');
+
+// Such a field with nothing in it. A browser also calls a number field empty while it holds no number
+// yet, such as a minus sign. That is no value, but somebody who is about to type one: it is never
+// saved, whoever reads the form gets what is stored (see textOf), and the field shows that again once
+// the person leaves it.
+export const isEmptyNumber = (control) => isNumberField(control) && !/[^\s,]/.test(control.value);
+
+const heldTexts = new WeakMap(); // for each number field: what it has held since the page last wrote in it
+
+/**
+ * Run `write`, by which the page puts values in `controls`. A browser can still undo what was typed
+ * or deleted before that, and then puts the old text next to the new number: 18000 becomes
+ * 1800018000. So it has to forget those steps. It does when the field changes its type, which also
+ * moves the caret to the front: a field that somebody is in only gets the check of undos below.
+ */
+export function fillControls(controls, write) {
+  const before = controls.filter(isNumberField).map((control) => [control, control.value]);
+  write();
+  for (const [control, text] of before) {
+    const isNew = control.value !== text;
+    if (isNew && control !== document.activeElement) {
+      const { type } = control;
+      control.type = type === 'text' ? 'search' : 'text';
+      control.type = type;
+    }
+    if (isNew || !heldTexts.has(control)) heldTexts.set(control, [control.value]);
+    window.addEventListener('input', checkUndo, true); // before every other listener; added only once
+  }
+}
+
+/** Put `value` in one control (see fillControls). */
+export const fillControl = (control, value) => fillControls([control], () => { control.value = value; });
+
+// For a browser that kept those steps: an undo or redo can only bring back what the field has held
+// since the page wrote in it. Anything else is a mix that nobody typed, and no edit.
+function checkUndo(event) {
+  const { target, inputType } = event;
+  const held = heldTexts.get(target);
+  if (!held) return;
+  if (!/^history/.test(inputType) || held.includes(target.value)) {
+    held.push(target.value);
+    return;
+  }
+  target.value = held.at(-1);
+  event.stopImmediatePropagation();
+}
 
 const storedTexts = new WeakMap(); // for each control of a form: what is stored
 /** What `control` holds, or what is stored when it is a number field that was emptied. */

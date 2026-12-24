@@ -3,7 +3,7 @@ import { parseQuickSettingSelection, writeQuickSettingSelection } from "./optimi
 import { fmtZonedDDMM, fmtZonedHHMM, withDisplayTimeZone } from "./time-zone.js";
 import { EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM, updateExportTariffUI } from "./export-tariff.js";
 import { EXTENDED_HORIZON_DEFAULTS, updateExtendedHorizonUI } from "./extended-horizon.js";
-import { createShownValues } from "./form-save.js";
+import { createShownValues, fillControls } from "./form-save.js";
 
 // ---------- UI <-> settings snapshot ----------
 /* v8 ignore start — all optional-chaining (?.) branches are untestable when els is always a complete DOM element map */
@@ -315,7 +315,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
     }
   }
   if (Object.keys(subset).length === 0) return;
-  fillForm(subset, settings);
+  fillControls(Object.values(subset), () => fillForm(subset, settings));
   shownValues(els).remember(snapshotUI(els), fields, settings);
   // fillForm derives these from the subset, which may lack the controls
   // they read or write; recompute them against the whole form.
@@ -326,7 +326,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
 }
 
 export function hydrateUI(els, obj = {}) {
-  fillForm(els, obj);
+  fillControls(Object.values(els), () => fillForm(els, obj));
   shownValues(els).hear(obj, Object.keys(SETTINGS_FIELDS).flatMap(settingsFields));
   shownValues(els).remember(snapshotUI(els), undefined, obj);
 }

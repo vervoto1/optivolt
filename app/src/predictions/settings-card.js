@@ -1,5 +1,5 @@
 import { saveConfig } from '../config-store.js';
-import { createFormSave } from '../form-save.js';
+import { createFormSave, fillControl } from '../form-save.js';
 import { showSaveStatus } from '../save-status.js';
 
 /**
@@ -17,7 +17,7 @@ export function createSettingsCard({ key, label, defaults, controls, read }) {
       if (!control) continue;
       const value = settings[key][field.slice(key.length + 1)];
       if (control.type === 'checkbox') control.checked = !!value;
-      else control.value = value;
+      else fillControl(control, value);
     }
   }
 

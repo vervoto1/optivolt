@@ -1,3 +1,5 @@
+import { fillControl } from "./form-save.js";
+
 export const QUICK_SETTING_DEFS = [
   { id: "batteryCapacity_Wh", selector: "#cap", label: "Battery capacity (Wh)", kind: "number" },
   { id: "batteryCost_cent_per_kWh", selector: "#bwear", label: "Battery cost (c€/kWh)", kind: "number" },
@@ -258,7 +260,7 @@ function syncControl(from, to) {
   if (isCheckbox(from)) {
     to.checked = from.checked;
   } else {
-    to.value = from.value;
+    fillControl(to, from.value);
   }
   to.disabled = from.disabled;
 }

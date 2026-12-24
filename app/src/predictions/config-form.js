@@ -1,5 +1,5 @@
 import { fetchPredictionConfig, savePredictionConfig } from '../api/api.js';
-import { createFormSave, isEmptyNumber, notSent, putChanges, textOf } from '../form-save.js';
+import { createFormSave, fillControl, isEmptyNumber, notSent, putChanges, textOf } from '../form-save.js';
 import { debounce } from '../utils.js';
 import { initValidation, rerenderTable } from '../predictions-validation.js';
 import { getLastAutoSelectRun, initAutoSelect } from './auto-select.js';
@@ -454,7 +454,7 @@ function setComparisonStatus(msg, isError = false) {
 
 function setVal(id, value) {
   const el = document.getElementById(id);
-  if (el) el.value = value;
+  if (el) fillControl(el, value);
 }
 
 function getVal(id) {
