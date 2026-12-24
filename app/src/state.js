@@ -190,7 +190,7 @@ const SETTINGS_FIELDS = {
   // EV native-charging feature parity
   evStartTime: (els) => els.evStartTime?.value ?? '',
   evMinSoc_percent: (els) => num(els.evMinSoc?.value),
-  // Empty = leave it out: Number('') is 0, which would mean "always wait".
+  // Left out while nothing is stored: Number('') is 0, which would mean "always wait".
   evDeferMinSoc_percent: (els) => ((els.evDeferMinSoc?.value ?? '').trim() === '' ? undefined : num(els.evDeferMinSoc.value)),
   evApplyPriceLimit: (els) => !!els.evApplyPriceLimit?.checked,
   evMaxPrice_cents_per_kWh: (els) => num(els.evMaxPrice?.value),
@@ -219,12 +219,15 @@ const SETTINGS_FIELDS = {
   haToken: (els) => (els.haToken?.value ?? '') || undefined,
 };
 
+/** The form as it is now. A number field that was emptied counts as what is stored (see form-save.js). */
 export function snapshotUI(els) {
   const nextConfig = {};
+  const shown = shownValues(els);
+  const valueOf = (field, read) => (shown.isEmptied(field) ? shown.storedValue(field) : read(els));
   for (const [key, spec] of Object.entries(SETTINGS_FIELDS)) {
     const value = typeof spec === "function"
-      ? spec(els)
-      : Object.fromEntries(Object.entries(spec).map(([name, read]) => [name, read(els)]));
+      ? valueOf(key, spec)
+      : Object.fromEntries(Object.entries(spec).map(([name, read]) => [name, valueOf(`${key}.${name}`, read)]));
     if (value !== undefined) nextConfig[key] = value;
   }
   return nextConfig;
@@ -239,8 +242,15 @@ export function settingsFields(key) {
 // What each form showed when it was last filled or saved; a save sends what differs from it.
 const shownByForm = new WeakMap();
 export function shownValues(els) {
-  if (!shownByForm.has(els)) shownByForm.set(els, createShownValues());
+  if (!shownByForm.has(els)) shownByForm.set(els, createShownValues((field) => numberControls(els, field)));
   return shownByForm.get(els);
+}
+
+// The controls of `field`, for the rule about emptied numbers. Not those of the CV thresholds: empty
+// means there that there is no such threshold, and half of one waits for its other number.
+function numberControls(els, field) {
+  if (field === "cvPhase.thresholds") return [];
+  return [...(fieldControls(els).get(field) ?? [])].map((name) => els[name]);
 }
 
 // For each field, the names of the els entries its reader touches.
@@ -317,6 +327,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
 
 export function hydrateUI(els, obj = {}) {
   fillForm(els, obj);
+  shownValues(els).hear(obj, Object.keys(SETTINGS_FIELDS).flatMap(settingsFields));
   shownValues(els).remember(snapshotUI(els), undefined, obj);
 }
 

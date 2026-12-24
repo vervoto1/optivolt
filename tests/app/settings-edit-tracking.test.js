@@ -46,6 +46,8 @@ describe('settings edit tracking on the real page', () => {
   it('maps a control on the page to every saved settings key', () => {
     const els = loadPage();
     els.haToken.value = 'token'; // write-only: only in the snapshot when typed
+    // Nor does an empty number field say anything.
+    for (const el of Object.values(els)) if (el?.type === 'number') el.value ||= '1';
     const savedKeys = Object.keys(snapshotUI(els));
 
     const tracked = new Set();

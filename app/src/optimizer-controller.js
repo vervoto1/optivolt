@@ -9,9 +9,9 @@ import { debounce, effectiveTargetSoc } from "./utils.js";
 import { saveConfig } from "./config-store.js";
 import { showSaveStatus } from "./save-status.js";
 import { serverNowMs } from "./server-clock.js";
-import { fetchLastPlan, fetchPlanStatus, requestRemoteSolve } from "./api/api.js";
+import { fetchLastPlan, fetchPlanStatus, fetchStoredSettings, requestRemoteSolve } from "./api/api.js";
 import { updateEvPanel } from "./ev-tab.js";
-import { isBlock, isSameField, mayBeStored } from "./form-save.js";
+import { isBlock, isSameField, mayBeStored, textOf } from "./form-save.js";
 import {
   hydrateSettingsKeys,
   isCvThresholdHalfTyped,
@@ -66,6 +66,7 @@ export function createOptimizerController({ els, services = {} }) {
     drawSocChart,
     fetchLastPlan,
     fetchPlanStatus,
+    fetchStoredSettings,
     renderTable,
     requestRemoteSolve,
     saveConfig,
@@ -115,11 +116,13 @@ export function createOptimizerController({ els, services = {} }) {
   // server.
   const dirtyKeys = new Map();
   let editGeneration = 0;
-  // The fields of blocks that were edited since the last save started.
+  // The fields of blocks that were edited since the last save started, and every number field that was emptied.
   const editedFields = new Set();
   // Blocks with a refused field whose other changes are saved: they go on with a mix of new values
   // and the stored one, and the message says so for as long as the field is refused.
   const savedAroundRefused = new Set();
+  // Controls with an edit that asks for a new plan, until one is being made.
+  const editsToPlan = new Set();
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
@@ -139,7 +142,20 @@ export function createOptimizerController({ els, services = {} }) {
     void persistConfig();
   }, 600);
 
+  // An edit that changes the plan. A number field that was emptied changes nothing, and takes back
+  // the edits of that field that were still waiting for a plan.
+  function solveAfterEdit(control) {
+    if (deps.settingsFieldsForElement(els, control).some(shown.isEmptied)) {
+      editsToPlan.delete(control);
+      if (editsToPlan.size === 0) debounceRun.cancel();
+      return;
+    }
+    editsToPlan.add(control);
+    debounceRun();
+  }
+
   async function onRun() {
+    editsToPlan.clear();
     solvesRunning += 1;
     planCheck?.abort(); // this solve overtakes its answer
     if (typeof persistConfigDebounced.cancel === "function") {
@@ -498,8 +514,18 @@ export function createOptimizerController({ els, services = {} }) {
   // while it had focus.
   function trackSettingsEdits(root = document) {
     const onEdit = (event) => {
+      const fields = deps.settingsFieldsForElement(els, event.target);
+      const emptied = fields.filter(shown.isEmptied);
+      if (emptied.length > 0) {
+        // No edit, and the end of one of this field that isn't saved yet.
+        for (const field of emptied) {
+          dirtyKeys.delete(field);
+          editedFields.add(field);
+        }
+        return;
+      }
       markSettingsDirty(...deps.settingsKeysForElement(els, event.target));
-      for (const field of deps.settingsFieldsForElement(els, event.target)) {
+      for (const field of fields) {
         // Half a CV threshold can't be read: no value yet, and nothing to put back.
         if (!field.includes(".") || (field === "cvPhase.thresholds" && isCvThresholdHalfTyped(els))) continue;
         shown.edited([field]);
@@ -509,13 +535,12 @@ export function createOptimizerController({ els, services = {} }) {
     root.addEventListener("input", onEdit, true);
     root.addEventListener("change", onEdit, true);
     root.addEventListener("focusout", (event) => {
-      const left = [...fieldsOfControl(event.target)].filter((field) => pendingRefill.has(field));
+      const isWaiting = (field) => pendingRefill.has(field) || shown.isEmptied(field);
+      const left = [...fieldsOfControl(event.target)].filter(isWaiting);
       if (left.length === 0) return;
       // Run once focus has moved on, so the next focused control is known.
       setTimeout(() => {
-        for (const field of left) {
-          if (pendingRefill.has(field)) refillFields(pendingRefill.get(field), [field]);
-        }
+        for (const field of left.filter(isWaiting)) showAgain(field, deps.snapshotUI(els));
       }, 0);
     }, true);
   }
@@ -559,7 +584,11 @@ export function createOptimizerController({ els, services = {} }) {
   }
 
   async function sendDirtySettings() {
-    if (dirtyKeys.size === 0) return null;
+    if (dirtyKeys.size === 0 && editedFields.size === 0) return null;
+    // After an answer that got lost only the server knows what to put back in an emptied field.
+    const lost = [...editedFields].filter(shown.isLost);
+    if (lost.length > 0) shown.hear(await deps.fetchStoredSettings({ strict: true }), lost);
+
     const form = deps.snapshotUI(els);
     const generations = new Map(dirtyKeys);
     const keys = [];
@@ -617,13 +646,21 @@ export function createOptimizerController({ els, services = {} }) {
   }
 
   // An edited field that the form reads as the value it showed before (0 typed
-  // where the minimum is 5) is not saved, so no answer will correct it: show
-  // the stored value again. refillFields leaves a changed field alone.
+  // where the minimum is 5), or that was emptied, is not saved, so no answer
+  // will correct it: show the stored value again. refillFields leaves a changed
+  // field alone.
   function showUnchangedAgain(form) {
-    for (const field of editedFields) {
-      refillFields(pendingRefill.get(field) ?? shown.withShown(form, field), [field]);
-    }
+    for (const field of editedFields) showAgain(field, form);
     editedFields.clear();
+  }
+
+  // Fill `field` with a value that was held back, or else as it was. An emptied
+  // number: with what the page last heard.
+  function showAgain(field, form) {
+    const heldBack = pendingRefill.get(field);
+    refillFields(shown.isEmptied(field)
+      ? shown.withStored(heldBack ?? form, [field])
+      : heldBack ?? shown.withShown(form, field), [field]);
   }
 
   // POST `keys` as one patch. When the server rejects it (400), save what it
@@ -702,7 +739,7 @@ export function createOptimizerController({ els, services = {} }) {
     const unsaved = new Set([...dirtyKeys.keys()].flatMap((key) => changedFields(form, key)));
     const refill = [];
     for (const field of fields) {
-      if (unsaved.has(field)) continue;
+      if (unsaved.has(field) || shown.isLost(field)) continue;
       if (editing.has(field)) {
         pendingRefill.set(field, settings);
         continue;
@@ -720,6 +757,7 @@ export function createOptimizerController({ els, services = {} }) {
   // the user's pending change is neither lost nor overwritten on screen.
   function hydrateServerSettings(settings) {
     if (!settings || typeof settings !== "object") return;
+    shown.hear(settings);
     rehydrateFromServer(settings, Object.keys(settings));
   }
 
@@ -759,8 +797,8 @@ export function createOptimizerController({ els, services = {} }) {
   function getVizConfig(rows) {
     const step_m = (rows[1]?.timestampMs - rows[0]?.timestampMs) / 60_000;
     return {
-      stepSize_m: step_m > 0 ? step_m : Number(els.step?.value),
-      batteryCapacity_Wh: Number(els.cap?.value),
+      stepSize_m: step_m > 0 ? step_m : Number(textOf(els.step)),
+      batteryCapacity_Wh: Number(textOf(els.cap)),
     };
   }
 
@@ -769,7 +807,7 @@ export function createOptimizerController({ els, services = {} }) {
       // The deadline the server made the plan on screen for, never worked out
       // here: the form may hold an edit that plan does not know yet.
       departureTime: lastEvReadyBy,
-      targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, els.evTargetSoc?.value),
+      targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, textOf(els.evTargetSoc)),
     } : null;
   }
 
@@ -787,6 +825,7 @@ export function createOptimizerController({ els, services = {} }) {
     persistConfigDebounced,
     queuePersistSnapshot,
     renderScheduleTable,
+    solveAfterEdit,
     trackSettingsEdits,
   };
 }

@@ -178,9 +178,9 @@ async function boot() {
 
   // Wire inputs with callbacks
   wireGlobalInputs(els, {
-    onInput: () => {
+    onInput: ({ target }) => {
       optimizer.queuePersistSnapshot();
-      optimizer.debounceRun();
+      optimizer.solveAfterEdit(target);
     },
     onSave: optimizer.queuePersistSnapshot,
     onRun: optimizer.onRun,

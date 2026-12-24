@@ -254,7 +254,7 @@ describe('thresholds that belong together', () => {
 
 it('a refused number of another block holds back that block, as before', async () => {
   const before = structuredClone(server.settings);
-  page.edit('shoreOptMaxShoreA', '');
+  page.edit('shoreOptMaxShoreA', '0');
   page.edit('shoreOptTickMs', '4000');
   await page.save();
   expect(server.settings).toEqual(before);
@@ -310,7 +310,7 @@ describe('what the message says about a function that goes on with the stored nu
   });
 
   it.each([
-    ['set back', () => page.edit('bccReduce', '3.5')], ['corrected', () => page.edit('bccReduce', '3.51')],
+    ['set back', () => page.edit('bccReduce', '3.5')], ['corrected', () => page.edit('bccReduce', '3.51')], ['emptied', () => page.edit('bccReduce', '')],
   ])('goes away when the number is %s, and does not come back with the next wrong one', async (_how, end) => {
     page.edit('bccReduce', '3.7');
     page.edit('bccDryRun', true);

@@ -4,6 +4,7 @@ import {
   fetchStoredSettings,
   triggerCalibration,
 } from '../api/api.js';
+import { textOf } from '../form-save.js';
 import { debounce } from '../utils.js';
 import { createSettingsCard } from './settings-card.js';
 import { buildTimeAxisFromTimestamps, getBaseOptions, renderChart } from '../charts.js';
@@ -19,7 +20,7 @@ const card = createSettingsCard({
   read: () => ({
     enabled: document.getElementById('adaptive-enabled')?.checked ?? false,
     mode: document.getElementById('adaptive-mode')?.value ?? 'suggest',
-    minDataDays: parseInt(document.getElementById('adaptive-min-days')?.value, 10) || 3,
+    minDataDays: parseInt(textOf(document.getElementById('adaptive-min-days')), 10) || 3,
   }),
 });
 
@@ -36,7 +37,7 @@ export async function initAdaptiveLearning() {
 
     const calBtn = document.getElementById('adaptive-calibrate');
     calBtn?.addEventListener('click', async () => {
-      const minDays = parseInt(document.getElementById('adaptive-min-days')?.value, 10) || 1;
+      const minDays = parseInt(textOf(document.getElementById('adaptive-min-days')), 10) || 1;
       calBtn.disabled = true;
       calBtn.textContent = 'Calibrating...';
       calBtn.classList.add('opacity-50', 'cursor-not-allowed');

@@ -17,10 +17,9 @@ const LIMITER = ['3.3', '3.4', '3.45', '3.5', '3.55', '3.6', '3.65', '35', ''];
 const TUNER = ['2.6', '3.3', '3.4', '3.45', '3.5', '3.55', '3.6', ''];
 const EDITS = {
   bccEnabled: [true, false], bccDryRun: [true, false], bccInterval: ['5', '3', '', '20'], bccStabilization: ['0', '-5', '45'],
-  bccRestore: LIMITER, bccReduce: LIMITER, bccEmergency: LIMITER, bccLevels: ['400,180,50,0', '300, 0'],
+  bccRestore: LIMITER, bccReduce: LIMITER, bccEmergency: LIMITER, bccLevels: ['400,180,50,0', '300, 0', ''],
   bbcEnabled: [true, false], bbcDryRun: [true, false], bbcHighCurrent: ['50', '55', '-1'],
-  bbcBottomFloor: TUNER.filter(Boolean), // the server makes 1.5 of an empty one
-  bbcBottomTop: TUNER, bbcTopStart: TUNER, bbcTopCap: TUNER, bbcCriticalHigh: TUNER,
+  bbcBottomFloor: TUNER, bbcBottomTop: TUNER, bbcTopStart: TUNER, bbcTopCap: TUNER, bbcCriticalHigh: TUNER,
   autoCalcInterval: ['0', '15', '5', ''], cvEnabled: [true, false], cvThreshold2Soc: ['98', '94', ''], cvThreshold2Power: ['600', ''],
 };
 const CORRECT = {
@@ -94,6 +93,10 @@ async function run(seed, steps) {
       expect(waiting, `${where}: held back without being named`).toEqual(waiting.filter((field) => messages.some((words) => words.includes(field))));
       expect(waiting, `${where}: a refusal, but everything is stored`).not.toEqual([]);
       edited = new Set(waiting);
+    }
+    if (!page.bar().includes('Failed to fetch')) {
+      const empty = Object.keys(EDITS).filter((control) => !control.startsWith('cv') && page.els[control].value === '');
+      expect(empty, `${where}: still empty`).toEqual([]);
     }
   }
   return count;

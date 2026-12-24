@@ -451,3 +451,67 @@ describe('an open page', () => {
     expect(count()).toEqual(before);
   });
 });
+
+describe('an emptied number field on an open page', () => {
+  const type = (value) => {
+    $('#cap').value = value;
+    $('#cap').dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  async function openSettings() {
+    await openPage();
+    for (const panel of document.querySelectorAll('.panel-hidden')) panel.classList.remove('panel-hidden');
+    $('#cap').focus();
+    expect(document.activeElement).toBe($('#cap'));
+    server.requests = [];
+  }
+  async function leave() {
+    $('#cap').dispatchEvent(new Event('change', { bubbles: true }));
+    $('#cap').blur();
+    await pass(1);
+  }
+
+  it('saves nothing, starts no calculation, and shows the stored number again when it is left', async () => {
+    await openSettings();
+    type('3'); // the last digit goes quickly after the one before
+    await pass(100);
+    type('');
+    await pass(5000);
+    expect($('#cap').value).toBe('');
+    await leave();
+    expect($('#cap').value).toBe('35000');
+    await pass(5000);
+    expect(server.requests).toEqual([]);
+    expect(server.settings.batteryCapacity_Wh).toBe(35000);
+  });
+
+  it('leaves the calculation for another edit alone', async () => {
+    await openSettings();
+    $('#step').value = '30';
+    $('#step').dispatchEvent(new Event('input', { bubbles: true }));
+    await pass(100);
+    type('');
+    await pass(1000);
+    expect(posts()).toEqual(['POST /settings', 'POST /calculate']);
+    expect(server.settings).toMatchObject({ stepSize_m: 30, batteryCapacity_Wh: 35000 });
+  });
+
+  it('Recompute goes on with the stored number', async () => {
+    await openSettings();
+    type('');
+    await leave();
+    $('#run').click();
+    await pass(1000);
+    expect(posts()).toEqual(['POST /calculate']);
+    expect($('#cap').value).toBe('35000');
+  });
+
+  it('another number is saved and calculated with, as before', async () => {
+    await openSettings();
+    type('');
+    await pass(1000);
+    type('30000');
+    await pass(1000);
+    expect(posts()).toEqual(['POST /settings', 'POST /calculate']);
+    expect(server.settings.batteryCapacity_Wh).toBe(30000);
+  });
+});
