@@ -28,21 +28,28 @@ export function createShownValues() {
   // Fields whose stored value the form reads as another one: a choice that is not in the list, a
   // number below the minimum, or nothing stored.
   const unlike = new Set();
+  const stored = new Map(); // what the server last said, per field
   /** The fields of `config`, as read from the form now, that a person changed. Unknown counts as changed. */
   const changed = (config) => fieldsOf(config)
     .filter((field) => !shown.has(field) || !same(shown.get(field), readField(config, field)));
   return {
     changed,
+    /** What is stored in `field`, as far as the page has heard. */
+    storedValue: (field) => stored.get(field),
+    /** The server says that `settings` are stored. */
+    hear(settings, fields = fieldsOf(settings)) {
+      for (const field of fields) stored.set(field, readField(settings, field));
+    },
     /** The changed fields, and those the form has no usable value for any more (e.g. a cleared number). */
     unsaved(config) {
       const present = new Set(fieldsOf(config));
       return [...changed(config), ...[...shown.keys()].filter((field) => !present.has(field))];
     },
-    /** `stored` is what the form was filled with; leave it out when `config` itself was stored. */
-    remember(config, fields = fieldsOf(config), stored = config) {
+    /** `from` is what the form was filled with; leave it out when `config` itself was stored. */
+    remember(config, fields = fieldsOf(config), from = config) {
       for (const field of fields) {
         shown.set(field, readField(config, field));
-        if (isSameField(config, stored, field)) unlike.delete(field);
+        if (isSameField(config, from, field)) unlike.delete(field);
         else unlike.add(field);
       }
     },

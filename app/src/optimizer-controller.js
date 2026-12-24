@@ -51,6 +51,8 @@ function refusedField(message, changed) {
   return field && more.length === 0 && SAVED_WITHOUT_REFUSED_FIELD.includes(field.split(".")[0]) ? field : null;
 }
 
+const blockOf = (field) => field.split(".")[0];
+
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -115,6 +117,9 @@ export function createOptimizerController({ els, services = {} }) {
   let editGeneration = 0;
   // The fields of blocks that were edited since the last save started.
   const editedFields = new Set();
+  // Blocks with a refused field whose other changes are saved: they go on with a mix of new values
+  // and the stored one, and the message says so for as long as the field is refused.
+  const savedAroundRefused = new Set();
   // How many saves have started with each key, so a plan solved before a
   // save of that key does not overwrite it (see syncRebalanceFromPlan).
   const saveStarts = new Map();
@@ -125,6 +130,7 @@ export function createOptimizerController({ els, services = {} }) {
   // typed in (field -> the settings to fill it from); shown once the user
   // leaves it without editing.
   const pendingRefill = new Map();
+  const shown = shownValues(els);
 
   const debounceRun = deps.debounce(onRun, 250);
   // The form is read when the debounce fires, not when it was queued, so a
@@ -481,7 +487,7 @@ export function createOptimizerController({ els, services = {} }) {
   // The fields of `key` that the user edited and that `form`, the form as it
   // is now, still holds a change in.
   function changedFields(form, key) {
-    return isBlock(form[key]) ? shownValues(els).changed({ [key]: form[key] }) : [key];
+    return isBlock(form[key]) ? shown.changed({ [key]: form[key] }) : [key];
   }
 
   // Listen (capturing, so before any control's own handler queues a save)
@@ -496,7 +502,7 @@ export function createOptimizerController({ els, services = {} }) {
       for (const field of deps.settingsFieldsForElement(els, event.target)) {
         // Half a CV threshold can't be read: no value yet, and nothing to put back.
         if (!field.includes(".") || (field === "cvPhase.thresholds" && isCvThresholdHalfTyped(els))) continue;
-        shownValues(els).edited([field]);
+        shown.edited([field]);
         editedFields.add(field);
       }
     };
@@ -566,7 +572,10 @@ export function createOptimizerController({ els, services = {} }) {
       else dirtyKeys.delete(key);
     }
     showUnchangedAgain(form);
-    if (keys.length === 0) return null;
+    if (keys.length === 0) {
+      savedAroundRefused.clear();
+      return null;
+    }
     for (const key of keys) saveStarts.set(key, (saveStarts.get(key) ?? 0) + 1);
 
     const { saved, failures, stored, refusedOver, refusedFields } = await saveKeys(keys, form, fields);
@@ -574,15 +583,37 @@ export function createOptimizerController({ els, services = {} }) {
     for (const key of saved) {
       const sent = fields.get(key).filter((field) => !refusedFields.has(field));
       for (const field of sent) pendingRefill.delete(field);
-      shownValues(els).remember(form, sent);
+      shown.remember(form, sent);
       const editedMeanwhile = dirtyKeys.get(key) !== generations.get(key);
       if (!editedMeanwhile && sent.length === fields.get(key).length) dirtyKeys.delete(key);
     }
     if (stored) rehydrateFromServer(stored, saved);
     // The refusal can be about a value from elsewhere that this form doesn't show yet.
     for (const [key, settings] of refusedOver) rehydrateFromServer(settings, [key]);
+    for (const key of SAVED_WITHOUT_REFUSED_FIELD) {
+      const mine = fields.get(key) ?? [];
+      const refused = mine.filter((field) => refusedFields.has(field));
+      if (refused.length > 0 && saved.includes(key)) savedAroundRefused.add(key);
+      // Nothing refused any more, or another change that could not be saved.
+      else if (mine.length === 0 || saved.includes(key) || (refused.length > 0 && refused.length < mine.length)) {
+        savedAroundRefused.delete(key);
+      }
+    }
     if (failures.length === 0) return null;
-    return [...new Set(failures.map((failure) => failure.message))].join("; ");
+    return [...new Set(failures.map((failure) => failure.message + whatIsInForce(failure, failures)))].join("; ");
+  }
+
+  // Said after a refusal when the other changes of that block are saved: the function goes on with
+  // the stored value. The message has the unit when it names a range ("… between 2.5 and 3.65 V").
+  function whatIsInForce(failure, failures) {
+    const { message, refused = [] } = failure;
+    const values = refused.map(shown.storedValue);
+    if (values.length === 0 || values.includes(undefined) || !savedAroundRefused.has(blockOf(refused[0]))) return "";
+    const unit = / between \S+ and \S+( \S+)$/.exec(message)?.[1] ?? "";
+    const text = values.map((value) => [value].flat().join(", ") + unit).join(" and ");
+    const [last] = failures.filter((other) => other.refused && blockOf(other.refused[0]) === blockOf(refused[0])).slice(-1);
+    return `. The stored ${text} ${values.length > 1 ? "stay" : "stays"} in force`
+      + (failure === last ? ", your other changes in this group are saved" : "");
   }
 
   // An edited field that the form reads as the value it showed before (0 typed
@@ -590,7 +621,7 @@ export function createOptimizerController({ els, services = {} }) {
   // the stored value again. refillFields leaves a changed field alone.
   function showUnchangedAgain(form) {
     for (const field of editedFields) {
-      refillFields(pendingRefill.get(field) ?? shownValues(els).withShown(form, field), [field]);
+      refillFields(pendingRefill.get(field) ?? shown.withShown(form, field), [field]);
     }
     editedFields.clear();
   }
@@ -613,17 +644,22 @@ export function createOptimizerController({ els, services = {} }) {
         const response = await (list.some((key) => isBlock(form[key])) ? deps.saveConfig(patch, changed) : deps.saveConfig(patch));
         result.saved.push(...list);
         for (const key of list) result.refusedOver.delete(key); // read before this save
-        if (response?.settings && typeof response.settings === "object") result.stored = response.settings;
+        shown.hear(form, changed);
+        if (response?.settings && typeof response.settings === "object") {
+          result.stored = response.settings;
+          shown.hear(response.settings);
+        }
       } catch (error) {
         const message = error?.message ?? String(error);
+        if (error?.stored) shown.hear(error.stored);
         // A field that is stored as it is here can't be the wrong one.
         const suspects = changed.filter((field) => !error?.stored || !isSameField(form, error.stored, field));
         const refused = error?.status === 400 ? refusedField(message, suspects) : null;
         if (refused) {
           console.error("Failed to persist settings", error);
-          result.failures.push({ message });
+          result.failures.push({ message, refused: [refused] });
           result.refusedFields.add(refused);
-          if (error.stored) result.refusedOver.set(refused.split(".")[0], error.stored);
+          if (error.stored) result.refusedOver.set(blockOf(refused), error.stored);
           const rest = list.filter((key) => changedOf(key).length > 0);
           if (rest.length > 0) await attempt(rest);
           return;
@@ -631,7 +667,7 @@ export function createOptimizerController({ els, services = {} }) {
         if (error?.status !== 400 || list.length === 1) {
           console.error("Failed to persist settings", error);
           result.failures.push({ keys: list, message });
-          if (mayBeStored(error)) shownValues(els).forget(changed);
+          if (mayBeStored(error)) shown.forget(changed);
           else if (error.stored) result.refusedOver.set(list[0], error.stored);
           return;
         }
