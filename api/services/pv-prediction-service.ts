@@ -7,7 +7,9 @@
 
 import { fetchHaStats } from './ha-client.ts';
 import { hasPvCoordinates, MISSING_PV_COORDINATES_MESSAGE } from './pv-coordinates.ts';
-import { postprocess, aggregateTo15Min } from '../../lib/ha-postprocess.ts';
+import { entityIdsForSensors } from './load-prediction-service.ts';
+import { MissingSensorError, missingSensorsField, type MissingSensor } from './sensor-alarm.ts';
+import { findSensorGaps, postprocess, aggregateTo15Min } from '../../lib/ha-postprocess.ts';
 import { fetchArchiveIrradiance, fetchExtendedForecastIrradiance, fetchForecastIrradiance } from './open-meteo-client.ts';
 import { expandHourlyTo15Min, OPEN_METEO_MAX_FORECAST_DAYS } from '../../lib/open-meteo.ts';
 /* v8 ignore start — import lines are module-load noise */
@@ -46,6 +48,8 @@ export interface PvForecastRunResult {
   truncatedAt?: string;
   /** Why the series ends at `truncatedAt`. */
   truncationReason?: string;
+  /** Sensors behind `pvSensor` without data for a day or longer; null when Home Assistant had no rows for any sensor. Absent: none. */
+  missingSensors?: MissingSensor[] | null;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -151,6 +155,11 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
   ]);
 
   let data = postprocess(rawData, sensors, derived);
+  // Trained without some hours of the day, the forecast would be 0 W there: the caller keeps the last one.
+  const pvEntityIds = entityIdsForSensors(sensors, derived, [pvSensor]);
+  const gaps = findSensorGaps(rawData, sensors.filter(s => pvEntityIds.includes(s.id)));
+  const knownHours = new Set(data.filter(d => d.sensor === pvSensor).map(d => d.hour));
+  if (gaps?.length && knownHours.size < 24) throw new MissingSensorError('PV', gaps);
   if (is15MinMode) {
     data = aggregateTo15Min(data);
   }
@@ -269,5 +278,5 @@ export async function runPvForecast(config: PredictionRunConfig & PlanningWindow
   // 8. Validation metrics
   const metrics = validatePvForecast(recent);
 
-  return { forecast, points, recent, metrics, model: pvModel, ...truncation };
+  return { forecast, points, recent, metrics, model: pvModel, ...truncation, ...missingSensorsField(gaps) };
 }

@@ -5,8 +5,8 @@
  */
 
 import { fetchHaStats } from './ha-client.ts';
-import { postprocess, getSensorNames } from '../../lib/ha-postprocess.ts';
-import type { HaDerivedSensor, HaSensor, StatRecord } from '../../lib/ha-postprocess.ts';
+import { findSensorGaps, postprocess, getSensorNames } from '../../lib/ha-postprocess.ts';
+import type { HaDerivedSensor, HaReading, HaSensor, SensorGap, StatRecord } from '../../lib/ha-postprocess.ts';
 import {
   predict,
   validate,
@@ -33,6 +33,7 @@ import {
 import type { TemperaturePredictConfig, TemperatureDaySummary } from '../../lib/load-predictor-temperature.ts';
 import { fetchTemperatureSeries } from './open-meteo-client.ts';
 import { hasPvCoordinates } from './pv-coordinates.ts';
+import { MissingSensorError, missingSensorsField, type MissingSensor } from './sensor-alarm.ts';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { PredictionRunConfig } from '../types.ts';
 import {
@@ -101,6 +102,8 @@ export interface ForecastRunResult {
   truncatedAt?: string;
   /** Why the series ends at `truncatedAt`. */
   truncationReason?: string;
+  /** Sensors of the formula without data for a day or longer; null when Home Assistant had no rows for any sensor. Absent: none. */
+  missingSensors?: MissingSensor[] | null;
 }
 
 /** A prediction run config plus the settings' optional `extendedHorizon` block (the planning window). */
@@ -189,9 +192,9 @@ function sensorNameOf(sensor: HaSensor): string {
  * are summed into one "Grid Import") and, for a derived sensor, the ids
  * behind each formula term, followed through nested derived sensors. A name
  * nothing maps onto falls back to every configured entity, which yields the
- * same "no data" result as today for a stale name. `postprocess` silently
- * treats a missing formula reference as 0, so narrowing has to be exact: a
- * derived series built from a partial fetch would be wrong, not empty.
+ * same "no data" result as today for a stale name. Narrowing has to be exact:
+ * a sensor that was not asked for looks like one without data, and the series
+ * that needs it stays empty.
  */
 export function entityIdsForSensors(sensors: HaSensor[], derived: HaDerivedSensor[], names: readonly string[]): string[] {
   const wanted = new Set<string>();
@@ -594,6 +597,40 @@ export async function scoreTemperatureStrategyPredictions(
   return { strategy, validationPredictions: entry.validationPredictions };
 }
 
+/** What a forecast is made from: the history, and which sensors lack rows in it. */
+interface History {
+  data: StatRecord[];
+  gaps: SensorGap[] | null;
+}
+
+function toHistory(rawData: Record<string, HaReading[]>, { sensors, derived }: PredictionRunConfig, entityIds: string[]): History {
+  return {
+    data: postprocess(rawData, sensors, derived),
+    gaps: findSensorGaps(rawData, sensors.filter(s => entityIds.includes(s.id))),
+  };
+}
+
+/**
+ * The hours that `predictor` has no value for because rows of a sensor are
+ * missing get the value of the other days. Does no day of the lookback know an
+ * hour before `baseEndIso`, where it would become 0 W, then there is no
+ * forecast, and the caller keeps the last one. Without such gaps: unchanged.
+ */
+function fillSensorGaps(
+  values: Array<number | null>,
+  { data, gaps }: History,
+  predictor: PredictConfig,
+  targets: PredictTarget[],
+  { baseEndIso }: PlanningWindow,
+): Array<number | null> {
+  if (!gaps?.length || !values.includes(null)) return values;
+  const onAnyDay = predict(data, { ...predictor, dayFilter: 'all' }, targets);
+  const filled = values.map((value, i) => value ?? onAnyDay[i].predicted);
+  const baseEndMs = Date.parse(baseEndIso);
+  if (filled.some((value, i) => value === null && targets[i].time < baseEndMs)) throw new MissingSensorError('load', gaps);
+  return filled;
+}
+
 /** Hourly targets from the current hour up to `endMs` (the forecast horizon). */
 function buildFutureTargets(nowMs: number, endMs: number): PredictTarget[] {
   const targets: PredictTarget[] = [];
@@ -631,7 +668,7 @@ async function runTemperatureForecast(config: LoadForecastRunConfig): Promise<Fo
   // `prefetched`: the history already fetched for the temperature model, passed
   // on when it covers what the historical forecast reads, so a fallback does
   // not run the same recorder query twice.
-  const fallback = async (reason: string, prefetched?: StatRecord[]): Promise<ForecastRunResult> => {
+  const fallback = async (reason: string, prefetched?: History): Promise<ForecastRunResult> => {
     if (!hp?.sensor) {
       throw new Error(`Temperature load forecast unavailable (${reason}) and no historical predictor is configured to fall back on`);
     }
@@ -662,9 +699,10 @@ async function runTemperatureForecast(config: LoadForecastRunConfig): Promise<Fo
     fetchEffectiveDayTemps(config, tp.lookbackWeeks, nowMs - extraWeeks * WEEK_MS, forecastDays, nowMs),
   ]);
   if (rawRes.status === 'rejected') throw rawRes.reason;
-  const data = postprocess(rawRes.value, sensors, derived);
+  const history = toHistory(rawRes.value, config, entityIds);
+  const { data } = history;
   // Same entities and at least the weeks runHistoricalForecast would fetch.
-  const reusable = hp?.sensor === tp.sensor && hp.lookbackWeeks <= tp.lookbackWeeks ? data : undefined;
+  const reusable = hp?.sensor === tp.sensor && hp.lookbackWeeks <= tp.lookbackWeeks ? history : undefined;
   if (tempRes.status === 'rejected') {
     return fallback(tempRes.reason instanceof Error ? tempRes.reason.message : String(tempRes.reason), reusable);
   }
@@ -697,20 +735,21 @@ async function runTemperatureForecast(config: LoadForecastRunConfig): Promise<Fo
     }
     // The fetched window already reaches back far enough for the historical
     // predictor when it predicts the same sensor with no longer a lookback.
-    const histData = hp.sensor === tp.sensor && hp.lookbackWeeks <= tp.lookbackWeeks + extraWeeks
-      ? data
-      : postprocess(await fetchHaStats({
+    const histEntityIds = entityIdsForSensors(sensors, derived, [hp.sensor]);
+    const histHistory = hp.sensor === tp.sensor && hp.lookbackWeeks <= tp.lookbackWeeks + extraWeeks
+      ? history
+      : toHistory(await fetchHaStats({
         haUrl,
         haToken,
-        entityIds: entityIdsForSensors(sensors, derived, [hp.sensor]),
+        entityIds: histEntityIds,
         startTime: new Date(nowMs - hp.lookbackWeeks * WEEK_MS).toISOString(),
-      }), sensors, derived);
-    const hist = predict(histData, hp, futureTargets);
+      }), config, histEntityIds);
+    const hist = predict(histHistory.data, hp, futureTargets);
     if (window.extended) {
-      const histGaps = historicalGaps(histData, hp, futureTargets, hist.map(h => h.predicted));
+      const histGaps = historicalGaps(histHistory.data, hp, futureTargets, hist.map(h => h.predicted));
       values.forEach((v, i) => { if (v === null) gaps[i] = histGaps[i]; });
     }
-    values = values.map((v, i) => v ?? hist[i].predicted);
+    values = fillSensorGaps(values.map((v, i) => v ?? hist[i].predicted), histHistory, hp, futureTargets, window);
     const message = `${missing} of ${future.length} forecast hours had no temperature prediction; the historical predictor filled them`;
     console.warn(`[predict] ${message}`);
     warnings.push(message);
@@ -742,6 +781,7 @@ async function runTemperatureForecast(config: LoadForecastRunConfig): Promise<Fo
     metrics,
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(truncatedAt ? { truncatedAt, truncationReason } : {}),
+    ...missingSensorsField(history.gaps),
   };
 }
 
@@ -802,11 +842,11 @@ export async function runForecast(config: LoadForecastRunConfig): Promise<Foreca
  * lookbackWeeks + 1 weeks this would fetch; `predict()` only reads back
  * `lookbackWeeks` from each target, so a longer window changes nothing.
  */
-async function runHistoricalForecast(config: LoadForecastRunConfig, prefetched?: StatRecord[]): Promise<ForecastRunResult> {
+async function runHistoricalForecast(config: LoadForecastRunConfig, prefetched?: History): Promise<ForecastRunResult> {
   const { historicalPredictor, haUrl, haToken, sensors, derived } = config;
 
-  let data = prefetched;
-  if (!data) {
+  let history = prefetched;
+  if (!history) {
     // Every cycle refetches lookbackWeeks + 1 weeks; only the entities behind
     // the predicted sensor are needed (merge- and derived-aware).
     const entityIds = entityIdsForSensors(sensors, derived, [historicalPredictor!.sensor]);
@@ -822,8 +862,9 @@ async function runHistoricalForecast(config: LoadForecastRunConfig, prefetched?:
       startTime,
     });
 
-    data = postprocess(rawData, sensors, derived);
+    history = toHistory(rawData, config, entityIds);
   }
+  const { data } = history;
 
   const now = new Date();
   const window = resolvePlanningWindow(config, now.getTime());
@@ -857,17 +898,13 @@ async function runHistoricalForecast(config: LoadForecastRunConfig, prefetched?:
   const allTargets: PredictTarget[] = [...recentTargets, ...futureTargets];
   const predictions = predict(data, historicalPredictor!, allTargets);
 
-  const mappedPoints = predictions.map(p => ({ time: p.time, value: p.predicted ?? 0 }));
+  const futureValues = predictions.slice(recentTargets.length).map(p => p.predicted);
+  const filled = fillSensorGaps(futureValues, history, historicalPredictor!, futureTargets, window);
   const { forecast: forecastSeries, truncatedAt, truncationReason } = truncateLoadSeries(
-    buildForecastSeries(mappedPoints, startIso, endIso),
+    buildForecastSeries(futureTargets.map((t, i) => ({ time: t.time, value: filled[i] ?? 0 })), startIso, endIso),
     window,
     futureTargets,
-    () => historicalGaps(
-      data,
-      historicalPredictor!,
-      futureTargets,
-      predictions.slice(recentTargets.length).map(p => p.predicted),
-    ),
+    () => historicalGaps(data, historicalPredictor!, futureTargets, futureValues),
     'historical',
   );
 
@@ -889,5 +926,11 @@ async function runHistoricalForecast(config: LoadForecastRunConfig, prefetched?:
 
   const metrics = computeErrorMetrics(recent, r => r.actual, r => r.predicted);
 
-  return { forecast: forecastSeries, recent, metrics, ...(truncatedAt ? { truncatedAt, truncationReason } : {}) };
+  return {
+    forecast: forecastSeries,
+    recent,
+    metrics,
+    ...(truncatedAt ? { truncatedAt, truncationReason } : {}),
+    ...missingSensorsField(history.gaps),
+  };
 }

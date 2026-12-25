@@ -63,6 +63,28 @@ export const WH_PER_UNIT: Readonly<Record<string, number>> = Object.freeze({
   MWh: 1_000_000,
 });
 
+const HOUR_MS = 3_600_000;
+const hourOf = (ms: number): number => Math.floor(ms / HOUR_MS);
+
+/** A sensor without a row in this many hours in which others had one is missing, not just late. */
+const MISSING_AFTER_HOURS = 24;
+
+/**
+ * A sensor is new when no more than this was on its meter before its first row
+ * (Wh): what a device can have counted in the factory or before it was added.
+ */
+const NEW_METER_MAX_WH = 10_000;
+
+/** A sensor of which rows are missing that others do have. */
+export interface SensorGap {
+  id: string;
+  name: string;
+  /** The end of the hour of its last row; null when it has no rows at all. */
+  sinceMs: number | null;
+  /** It has no rows at all, or none for a day (MISSING_AFTER_HOURS). False: a short gap, or one that is over. */
+  isMissing: boolean;
+}
+
 /**
  * Multiplier from a declared unit to Wh, or null when the unit is not an energy
  * unit we know (callers then fall back to treating the value as Wh, with a warning).
@@ -115,6 +137,64 @@ export function aggregateTo15Min(records: StatRecord[]): StatRecord[] {
   return [...buckets.values()].sort((a, b) => a.time - b.time || a.sensor.localeCompare(b.sensor));
 }
 
+/** Every moment for which at least one sensor has a row, in order. */
+function rowTimes(rawData: Record<string, HaReading[]>): number[] {
+  return [...new Set(Object.values(rawData).flatMap(readings => readings.map(d => d.start)))].sort((a, b) => a - b);
+}
+
+/**
+ * Did the sensor start to exist with this row, its first? Then neither its own
+ * meter (`state`) nor Home Assistant (`sum`) had counted anything before it. The
+ * meter of a device that got a new entity, and the sum of a sensor that was
+ * silent for longer than the window, say otherwise. No reading: not new.
+ */
+function isNewMeter({ change, state, sum }: HaReading, multiplier: number): boolean {
+  return [state, sum].every(total => typeof total === 'number' && Math.abs(total - (change ?? 0)) * multiplier <= NEW_METER_MAX_WH);
+}
+
+/**
+ * The hours in which it is unknown what a sensor counted: it has no row although
+ * others have. The first row after a gap holds the energy of the whole gap, so
+ * that hour is unknown too. Before the first row of a new sensor there was
+ * nothing to count, which is 0 and not unknown.
+ */
+function unknownHours(readings: HaReading[], times: number[], unit: string): Set<number> {
+  const own = new Set(readings.map(d => d.start));
+  const first = readings[0];
+  const fromMs = first && isNewMeter(first, whPerUnit(unit) ?? 1) ? first.start : -Infinity;
+  const unknown = new Set<number>();
+  let isGap = false;
+  for (const time of times) {
+    if (time < fromMs) continue;
+    if (!own.has(time) || isGap) unknown.add(hourOf(time));
+    isGap = !own.has(time);
+  }
+  return unknown;
+}
+
+/**
+ * Which of these sensors lack rows that others in `rawData` have. Null when
+ * there are no rows at all: then it is Home Assistant that has nothing to say,
+ * and nothing is known about the sensors.
+ */
+export function findSensorGaps(rawData: Record<string, HaReading[]>, sensors: HaSensor[]): SensorGap[] | null {
+  const times = rowTimes(rawData);
+  if (times.length === 0) return null;
+  const hours = [...new Set(times.map(hourOf))];
+  return sensors.flatMap(({ id, name, unit }) => {
+    const readings = rawData[id] ?? [];
+    if (unknownHours(readings, times, unit).size === 0) return [];
+    const last = readings.at(-1);
+    const missed = last ? hours.filter(hour => hour > hourOf(last.start)).length : Infinity;
+    return [{
+      id,
+      name: name ?? id,
+      sinceMs: last ? (hourOf(last.start) + 1) * HOUR_MS : null,
+      isMissing: missed >= MISSING_AFTER_HOURS,
+    }];
+  });
+}
+
 export function postprocess(
   rawData: Record<string, HaReading[]>,
   sensors: HaSensor[],
@@ -158,7 +238,8 @@ export function postprocess(
 
   const timestamps = [...new Set(flat.map(d => d.time))].sort((a, b) => a - b);
 
-  const sensorsByTime = new Map<number, Map<string, number>>();
+  // null: unknown, because a sensor has no row (see unknownHours)
+  const sensorsByTime = new Map<number, Map<string, number | null>>();
   for (const [key, value] of byTimeAndSensor) {
     const [timeStr, sensor] = key.split('|');
     const time = Number(timeStr);
@@ -166,16 +247,30 @@ export function postprocess(
     sensorsByTime.get(time)!.set(sensor, value);
   }
 
-  // Compute derived series
+  const times = rowTimes(rawData);
+  for (const [id, name] of Object.entries(nameOf)) {
+    const unknown = unknownHours(rawData[id] ?? [], times, unitOf[id]);
+    for (const time of timestamps) {
+      if (unknown.has(hourOf(time))) sensorsByTime.get(time)!.set(name ?? id, null);
+    }
+  }
+
+  // Compute derived series. A term that names no configured sensor, and a sensor
+  // that did not exist yet, have no entry and count as 0.
   if (derived.length > 0) {
     for (const time of timestamps) {
       const sensorsMap = sensorsByTime.get(time)!;
       for (const { name, formula } of derived) {
-        let value = 0;
+        let value: number | null = 0;
         for (const term of formula) {
           const sign = term[0] === '-' ? -1 : 1;
           const ref = term.slice(1);
-          value += sign * (sensorsMap.get(ref) ?? 0);
+          const part = sensorsMap.get(ref);
+          if (part === null) {
+            value = null;
+            break;
+          }
+          value += sign * (part ?? 0);
         }
         sensorsMap.set(name, value);
       }
@@ -186,6 +281,7 @@ export function postprocess(
   for (const time of timestamps) {
     const date = new Date(time);
     for (const [sensor, value] of sensorsByTime.get(time)!) {
+      if (value === null) continue;
       result.push({
         date: date.toISOString(),
         time,

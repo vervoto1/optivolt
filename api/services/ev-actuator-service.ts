@@ -22,6 +22,8 @@ import { resolveEvMode } from './ev-mode.ts';
  *    that does not help, the owner is told (see checkOwnCharge)
  *  - a car that refuses the first start of a block is tried for as long as the plan wants
  *    it; after REFUSED_TRIES in REFUSED_FOR_MS the owner is told (see refusedStarts)
+ *  - the Stop button stops a charge whoever started it; in Auto somebody else's charge is
+ *    left alone, as contention (see isStopDue)
  *  - clean startup: tick 1 seeds lastCommand from the observed state and writes
  *    nothing (no blip); tick 2+ apply normal idempotent writes.
  *  - single owner: contention is detected (observed diverges from commanded) and
@@ -96,7 +98,7 @@ const REFUSED_FOR_MS = 16.5 * 60_000;
 /** Older ones no longer count: a car that had just fallen asleep on two nights does not refuse. */
 const REFUSED_COUNTS_MS = 12 * 3600_000;
 
-/** Our last command, while its outcome is unknown: the call timed out or failed. */
+/** Our last command, while its outcome is unknown: the call timed out or failed, or a stop of the Stop button does not show yet. */
 interface OpenCommand {
   /** On, off, or the charge current (A). */
   value: boolean | number;
@@ -111,6 +113,12 @@ interface OpenCommand {
 // In-memory single-owner state. lastCommand === null means "not yet boot-seeded".
 let lastCommand: { on: boolean; amps: number | null } | null = null;
 let openCommand: OpenCommand | null = null;
+/**
+ * With Stop on: when a stop of ours showed, and the level at that moment. Home Assistant shows "off" as soon as the car
+ * has accepted a stop, but puts back what it last saw when the car sleeps again at its next look: an "on" from before the
+ * stop. Null once it must have looked at the car since.
+ */
+let stopShown: { atMs: number; soc_percent: number | null } | null = null;
 // A command can take a minute, and POST /ev/override runs a tick of its own meanwhile.
 let isSending = false;
 // A boot seed is a guess when the switch showed nothing. Up to this time a charge of our own can still turn up.
@@ -145,6 +153,7 @@ export function getLastActuation(): ActuationRecord {
 export function resetEvActuatorState(): void {
   lastCommand = null;
   openCommand = null;
+  stopShown = null;
   block = newBlock();
   lastNewStart = null;
   refusedStarts = [];
@@ -200,8 +209,17 @@ function provenFrom(value: boolean | number, shownOn: boolean | null, nowMs: num
   return value && nowMs >= seedUnsureUntilMs ? Infinity : nowMs + CHANGE_SHOWN_MS;
 }
 
-/** Send on, off or the charge current. `shownOn` is what the switch showed just before. Throws when the call fails. */
-async function sendCommand(settings: Settings, value: boolean | number, shownOn: boolean | null, nowMs: number): Promise<void> {
+/** The command that was just sent, as an open one: each time in a row it waits longer for its repeat. */
+function opened(value: boolean | number, error: string, provenFromMs: number, nowMs: number): OpenCommand {
+  const sent = (openCommand?.value === value ? openCommand.sent : 0) + 1;
+  return { value, error, sent, sentAtMs: nowMs, nextSendAtMs: nowMs + repeatAfterMs(sent), provenFromMs };
+}
+
+/**
+ * Send on, off or the charge current. `shownOn` is what the switch showed just before. `isButtonStop`: the Stop button
+ * is on, and a stop that was accepted counts only once the switch shows it. Throws when the call fails.
+ */
+async function sendCommand(settings: Settings, value: boolean | number, shownOn: boolean | null, nowMs: number, isButtonStop = false): Promise<void> {
   const call = typeof value === 'number'
     ? { domain: 'number', service: 'set_value', target: { entity_id: settings.evChargerCurrentEntity }, data: { value } }
     : { domain: 'switch', service: value ? 'turn_on' : 'turn_off', target: { entity_id: settings.evChargerSwitchEntity } };
@@ -211,20 +229,17 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
   try {
     await callHaService({ haUrl: settings.haUrl, haToken: settings.haToken, ...call, timeoutMs: COMMAND_TIMEOUT_MS });
   } catch (err) {
-    const before = openCommand?.value === value ? openCommand : null;
-    const sent = (before?.sent ?? 0) + 1;
-    openCommand = {
-      value, error: msg(err), sent, sentAtMs: nowMs, nextSendAtMs: nowMs + repeatAfterMs(sent),
-      provenFromMs: before?.provenFromMs ?? provenFrom(value, shownOn, nowMs),
-    };
+    openCommand = opened(value, msg(err), openCommand?.value === value ? openCommand.provenFromMs : provenFrom(value, shownOn, nowMs), nowMs);
     if (isFirstStart) refusedStarts.push({ atMs: nowMs, canShowUntilMs: (err as Error).name === 'TimeoutError' ? nowMs + CHANGE_SHOWN_MS : 0 });
-    console.warn(`[ev-actuator] ${commandName(value)} failed (${sent}x), outcome unknown: ${msg(err)}`);
+    console.warn(`[ev-actuator] ${commandName(value)} failed (${openCommand.sent}x), outcome unknown: ${msg(err)}`);
     throw err;
   } finally {
     isSending = false;
   }
   // A new start that was not answered can still take effect after this stop: it stays watched.
-  if (value || openCommand?.value !== true) openCommand = null;
+  if (value || openCommand?.value !== true) {
+    openCommand = isButtonStop ? opened(value, 'accepted, but the switch still shows "on"', 0, nowMs) : null;
+  }
   // A switch command leaves the current to be set again.
   lastCommand = typeof value === 'number' ? { on: true, amps: value } : { on: value, amps: null };
 }
@@ -234,13 +249,14 @@ async function sendCommand(settings: Settings, value: boolean | number, shownOn:
  * given, and the rest of the tick goes on from there. A command that the plan no longer wants is
  * not repeated, but watched for as long as it can still show.
  */
-function settleOpenCommand(shownOn: boolean | null, wantsOn: boolean, nowMs: number): void {
+function settleOpenCommand(shownOn: boolean | null, decision: EvDecision, nowMs: number): void {
   if (openCommand === null || typeof openCommand.value === 'number') return;
-  const isWanted = openCommand.value === wantsOn;
+  const isWanted = openCommand.value === decision.is_charging;
   const isProven = isWanted ? nowMs >= openCommand.provenFromMs : openCommand.provenFromMs < Infinity;
   if (shownOn === openCommand.value && isProven) {
     lastCommand = { on: shownOn, amps: null };
     openCommand = null;
+    if (!shownOn) stopShown = { atMs: nowMs, soc_percent: decision.liveSoc_percent };
   } else if (!isWanted && nowMs - openCommand.sentAtMs >= CHANGE_SHOWN_MS) {
     openCommand = null;
   } else {
@@ -249,6 +265,21 @@ function settleOpenCommand(shownOn: boolean | null, wantsOn: boolean, nowMs: num
     // Wanted again later, it is a new command: that must not wait for the repeat of this one.
     if (!isWanted) Object.assign(openCommand, { sent: 0, nextSendAtMs: 0 });
   }
+}
+
+/**
+ * Whether the Stop button asks for a stop: the switch shows "on", whoever started the charge. In that mode the car is
+ * plugged in at home. After a stop that showed, an "on" can be the one from before it, and a stop for that would wake
+ * the car for nothing, every ten minutes. It is another one when the level has changed: Home Assistant reads both in
+ * the same look. Or when the switch has shown "off" for longer than it takes until the next look.
+ */
+function isStopDue(decision: EvDecision, shownOn: boolean | null, nowMs: number): boolean {
+  const isButtonStop = decision.mode === 'manual_stop';
+  const hasLooked = stopShown !== null && shownOn === false && nowMs - stopShown.atMs >= CHANGE_SHOWN_MS;
+  if (!isButtonStop || hasLooked) stopShown = null;
+  if (!isButtonStop || shownOn !== true) return false;
+  const level = decision.liveSoc_percent;
+  return stopShown === null || (level !== null && level !== stopShown.soc_percent);
 }
 
 /**
@@ -498,8 +529,10 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   }
 
   // Stop was pressed: then it does not matter who started the charge.
-  if (decision.mode === 'manual_stop' && openCommand?.value === true) openCommand.provenFromMs = 0;
-  settleOpenCommand(shownOn, desired.on, nowMs);
+  const isButtonStop = decision.mode === 'manual_stop';
+  if (isButtonStop && openCommand?.value === true) openCommand.provenFromMs = 0;
+  settleOpenCommand(shownOn, decision, nowMs);
+  const mustStop = isStopDue(decision, shownOn, nowMs);
 
   const ownCharge = checkOwnCharge(decision, shownOn, isByHand, offSinceMs, nowMs);
   const isOver = shownOn === true || decision.plugConnected === false
@@ -534,11 +567,11 @@ export async function runActuatorTick(nowMs: number = Date.now()): Promise<Actua
   // amps write then throws, the on/off we actually issued is still recorded.
   let wrote = false;
   try {
-    if (desired.on !== lastCommand.on || ownCharge === 'start') {
+    if (desired.on !== lastCommand.on || ownCharge === 'start' || mustStop) {
       const held = heldBack(desired.on);
       if (held) return held;
       if (ownCharge === 'start') await startAgain(settings, nowMs);
-      else await sendCommand(settings, desired.on, shownOn, nowMs);
+      else await sendCommand(settings, desired.on, shownOn, nowMs, isButtonStop);
       wrote = true;
     }
     // The current waits for a stop that is still open: it would take the place of that in openCommand.
