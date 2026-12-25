@@ -81,6 +81,29 @@
       box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
     }
 
+    /* "press Enter to save" at a number that is being typed (typing-hint.js): on the lower
+       edge of the field, below its text and above a help text, so it covers neither. */
+    .has-typing-hint {
+      position: relative;
+    }
+
+    .typing-hint {
+      position: absolute;
+      top: 0; /* until it has its place: past the right edge it would scroll a narrow page */
+      left: 0;
+      z-index: 10;
+      margin-top: -10px;
+      padding: 1px 6px;
+      border-radius: 9999px;
+      background: #0369a1;
+      color: #fff;
+      font-size: 0.6875rem;
+      font-weight: 500;
+      line-height: 14px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
     /* === Sidebar section label === */
     .sidebar-label {
       display: inline-flex;
@@ -571,6 +594,9 @@
       </div>
     </div>
   </header>
+
+  <!-- What the hint at a number that is being typed says, for a screen reader (typing-hint.js) -->
+  <p id="typing-status" role="status" class="sr-only"></p>
 
   <!-- A settings save that was refused or failed: outside the tabs, so it shows on each of them -->
   <div id="save-status" role="alert" hidden
@@ -1337,7 +1363,7 @@
               <label class="block text-sm">
                 <span class="sr-only">Watts</span>
                 <div class="relative">
-                  <input id="forecast-adjustment-watts" type="number" step="10" class="form-input pr-10" placeholder="0"
+                  <input id="forecast-adjustment-watts" data-own-save type="number" step="10" class="form-input pr-10" placeholder="0"
                     autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
                   <span class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm font-medium text-slate-400 dark:text-slate-500">
                     W

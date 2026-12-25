@@ -25,6 +25,8 @@ Browser modules providing UI logic, state management, charting, predictions, and
 | `extended-horizon.js` | Multi-day horizon card: defaults and the status line from `summary.extendedHorizon` (`describeExtendedHorizonStatus()`, `updateExtendedHorizonUI()`) |
 | `server-clock.js` | Server clock offset from the `Date` header of `GET /timezone` and `GET /calculate/last`: `serverNowMs()`, `syncServerClock()` |
 | `theme.js` | Dark mode toggle: localStorage persistence, system preference detection |
+| `typing-hint.js` | "press Enter to save" at the field with a number that doesn't count yet. Called only from `setTypingIn()` in `form-save.js` |
+| `page-left.js` | Leaving the page counts as leaving the field: ends the typing on `pagehide`, and tells `config-store.js` and `api/api.js` to send what is left in a way that outlives the page |
 | `utils.js` | `debounce()` for saves and plans after an edit, and `runWaiting()`, which does what is waiting at once |
 
 ## Subdirectories

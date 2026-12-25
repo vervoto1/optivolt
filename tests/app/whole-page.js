@@ -18,10 +18,11 @@ export const pass = (ms) => vi.advanceTimersByTimeAsync(ms);
 
 /**
  * Sets such a page up for each test of a file. `server` is the one of the test that runs, `answers`
- * maps paths to what else the server says: a body, or a function that gives one.
+ * maps paths to what else the server says: a body, or a function that gives one. `outliving` lists what
+ * was sent so that it goes on when the page is gone.
  */
 export function useWholePage(settings) {
-  const page = { server: null, answers: {} };
+  const page = { server: null, answers: {}, outliving: [] };
   let listeners; // on the document and the window, which outlive a page here
 
   beforeEach(() => {
@@ -35,9 +36,11 @@ export function useWholePage(settings) {
       vi.spyOn(target, 'addEventListener').mockImplementation((...args) => { listeners.push([target, args]); add(...args); });
     }
     page.server = fakeServer(settings, structuredClone(PREDICTION));
+    page.outliving = [];
     page.answers = { '/calculate': { solverStatus: 'Optimal', rows: [], summary: {} } };
     vi.stubGlobal('fetch', async (url, init) => {
       const path = url.replace(/^\./, '');
+      if (init.keepalive) page.outliving.push(JSON.parse(init.body));
       if (path === '/settings' || path === '/predictions/config') return page.server.fetch(url, init);
       page.server.requests.push({ method: init.method, path });
       const answer = page.answers[path];

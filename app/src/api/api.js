@@ -1,5 +1,6 @@
 import { getJson, postJson } from "./client.js";
 import { isBlock } from "../form-save.js";
+import { isPageLeft } from "../page-left.js";
 import { syncServerClock } from "../server-clock.js";
 
 // --- Settings ---
@@ -16,7 +17,7 @@ export async function fetchStoredSettings({ strict = false } = {}) {
 }
 
 export function saveStoredSettings(config) {
-  return postJson("/settings", config);
+  return postJson("/settings", config, { keepalive: isPageLeft() });
 }
 
 // --- Solver ---

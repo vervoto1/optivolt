@@ -1,6 +1,7 @@
 // Saving a form that shows a copy of stored settings. That copy gets old: another page, a phone or
 // the server itself changes a setting, and an open page does not notice. So a save must not send
 // what the form shows, but only what the person changed in it, put into what is stored right now.
+import { showTypingHint } from './typing-hint.js';
 import { runWaiting } from './utils.js';
 
 /** A setting that is saved as one object. Each entry is a field somebody can change; a list is one field. */
@@ -23,6 +24,9 @@ function withField(config, field, value) {
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Only `fields` of `config`. */
+export const onlyFields = (config, fields) => fields.reduce((part, field) => withField(part, field, readField(config, field)), {});
+
 /** Whether `field` has the same value in two configs. */
 export const isSameField = (a, b, field) => same(readField(a, field), readField(b, field));
 
@@ -37,17 +41,25 @@ export const isEmptyNumber = (control) => isNumberField(control) && !/[^\s,]/.te
 // The number field somebody is typing in. What it holds is no value yet: nobody hears of the typing,
 // and whoever reads the form gets what is stored (see textOf).
 let typingIn = null;
+let textBefore = ''; // what that field held when the typing began
 export const isTypingIn = (control) => control !== null && control === typingIn;
+
+const numbersIn = (text) => text.split(/[\s,]+/).filter(Boolean).map(Number).join();
+
+/** Somebody types in `control`, or no longer in any (null). A hint says so while it holds another number than the stored one. */
+function setTypingIn(control) {
+  typingIn = control;
+  const isOther = control && !isEmptyNumber(control) && numbersIn(control.value) !== numbersIn(storedTexts.get(control) || textBefore);
+  showTypingHint(isOther ? control : null);
+}
 
 /**
  * The number counts now: he leaves the field or presses Enter, or a plan is asked for from the
  * keyboard. It becomes an edit like any other, and what waits for a pause after an edit is done at once.
  */
 export function finishTyping() {
-  const control = typingIn;
-  if (!control) return;
-  typingIn = null;
-  control.dispatchEvent(new Event('input', { bubbles: true }));
+  if (!typingIn) return;
+  typingIn.dispatchEvent(new Event('input', { bubbles: true })); // ends the typing before anybody hears of it (see onInput)
   runWaiting();
 }
 
@@ -77,6 +89,7 @@ export function fillControls(controls, write) {
       control.type = type === 'text' ? 'search' : 'text';
       control.type = type;
     }
+    if (isNew && isTypingIn(control)) setTypingIn(null);
     if (isNew || !heldTexts.has(control)) heldTexts.set(control, [control.value]);
     // Before the listeners of the forms, and added only once.
     control.ownerDocument.addEventListener('input', onInput, true);
@@ -98,11 +111,13 @@ function onInput(event) {
     event.stopImmediatePropagation();
     return;
   }
+  if (!isTypingIn(target)) textBefore = held.at(-1);
   held.push(target.value);
   // Each step of the arrows or the wheel is a finished number: an edit without the name of a way to
-  // type (Firefox calls it a replacement).
-  const isTyped = inputType && inputType !== 'insertReplacementText' && target === target.ownerDocument.activeElement;
-  typingIn = isTyped ? target : null;
+  // type (Firefox calls it a replacement). A dialog with its own button to save hears every key.
+  const isTyped = inputType && inputType !== 'insertReplacementText' && target === target.ownerDocument.activeElement
+    && !target.matches('[data-own-save]');
+  setTypingIn(isTyped ? target : null);
   if (isTyped) event.stopImmediatePropagation();
 }
 

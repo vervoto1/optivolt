@@ -76,7 +76,7 @@ describe('api.js wrappers', () => {
   it('saveStoredSettings calls postJson /settings', async () => {
     postJson.mockResolvedValue({});
     await saveStoredSettings({ foo: 1 });
-    expect(postJson).toHaveBeenCalledWith('/settings', { foo: 1 });
+    expect(postJson).toHaveBeenCalledWith('/settings', { foo: 1 }, { keepalive: false });
   });
 
   it('fetchHaEntityState calls getJson with encoded entity ID', () => {

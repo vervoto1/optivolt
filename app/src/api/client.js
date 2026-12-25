@@ -16,6 +16,7 @@ async function requestJson(path, init = {}) {
     headers: init.headers,
     body: init.body,
     signal: init.signal,
+    keepalive: init.keepalive, // outlives the page; a browser takes 64 kB at most, for all together
   };
 
   const response = await fetch(buildApiUrl(path), options);

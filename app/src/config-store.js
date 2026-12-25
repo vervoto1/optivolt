@@ -1,5 +1,6 @@
 import { fetchStoredSettings, saveStoredSettings } from "./api/api.js";
-import { notSent, putChanges } from "./form-save.js";
+import { notSent, onlyFields, putChanges } from "./form-save.js";
+import { whenPageIsLeft } from "./page-left.js";
 
 // Load exactly what the API has; do not merge client defaults anymore.
 export async function loadInitialConfig() {
@@ -49,20 +50,23 @@ function refuseUnreadableLevel({ batteryChargeControl: block }) {
  * The block is still sent complete, because a server that fills gaps with
  * defaults must not get any. An error of the save then has the settings that
  * were read as `stored`.
+ *
+ * A page that is left can't wait for that read. It sends only the fields: the
+ * server puts them into the block as it has it then.
  */
 export async function saveConfig(config, changed) {
   if (!changed) return saveStoredSettings(config);
   let stored;
   try {
-    stored = await fetchStoredSettings({ strict: true });
+    stored = await Promise.race([fetchStoredSettings({ strict: true }), whenPageIsLeft]);
   } catch (error) {
     throw notSent(error);
   }
   try {
-    const complete = putChanges(stored, config, changed);
+    const complete = stored ? putChanges(stored, config, changed) : config;
     refuseBalanceOrder(complete, changed);
     refuseUnreadableLevel(complete);
-    return await saveStoredSettings(complete);
+    return await saveStoredSettings(stored ? complete : onlyFields(config, changed));
   } catch (error) {
     throw Object.assign(error, { stored });
   }
