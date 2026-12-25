@@ -11,6 +11,7 @@ import { loadPredictionConfig } from './prediction-config-store.ts';
 import { withRetry } from './retry.ts';
 import { recordFullSocObservation } from './rebalance-nudge.ts';
 import { maybeRefreshPriceForecast } from './price-forecast-service.ts';
+import { updateSensorAlarm } from './sensor-alarm.ts';
 import type { Data } from '../types.ts';
 import { extendedHorizonOf, firstNonFiniteIndex } from '../../lib/time-series-utils.ts';
 
@@ -172,6 +173,8 @@ export async function refreshSeriesFromVrmAndPersist(): Promise<void> {
         shouldFetchApiLoad ? withRetry(() => runForecast(runConfig), { label: 'load forecast' }) : Promise.resolve(null),
         shouldFetchApiPv && pvLocated ? withRetry(() => runPvForecast(runConfig), { label: 'pv forecast' }) : Promise.resolve(null),
       ]);
+      // Not awaited: planning never waits for a message.
+      void updateSensorAlarm(settings, loadRes, pvRes);
 
       /* v8 ignore start — optional chaining null paths (loadRes.value?.forecast?.values) are untestable when resolved */
       if (shouldFetchApiLoad) {
@@ -201,6 +204,9 @@ export async function refreshSeriesFromVrmAndPersist(): Promise<void> {
       }
     }
   }
+
+  // Both come from elsewhere now: no sensor matters any more.
+  if (!shouldFetchApiLoad && !shouldFetchApiPv) void updateSensorAlarm(settings);
 
   if (shouldFetchPrices && prices) {
     patch.importPrice = {

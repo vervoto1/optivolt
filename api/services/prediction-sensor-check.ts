@@ -6,10 +6,11 @@
  * redone for the fork's JSON sensor editor and server-side).
  *
  * Why: the forecast pipeline is silent about a bad sensor. A mistyped or
- * renamed entity id simply returns no statistics, `postprocess` treats a
- * formula term with no data as 0, and a unit the code does not convert is
- * read as Wh — each of these biases the load or PV series the LP plans on,
- * with no error anywhere. This check names each problem per entity.
+ * renamed entity id simply returns no statistics (no forecast can be made then,
+ * see sensor-alarm.ts), a formula term that names no sensor counts as 0, and a
+ * unit the code does not convert is read as Wh: the last two bias the load or PV
+ * series the LP plans on, with no error anywhere. This check names each problem
+ * per entity.
  *
  * It is advisory only. It never blocks saving the config, and an unreachable
  * HA is reported as such (`reachable: false`) instead of failing every
@@ -107,7 +108,7 @@ export function checkPredictionSensors(
 
     if (byId) {
       if (!state) {
-        flag('error', 'not found in Home Assistant; it would contribute no data (a derived term using it counts as 0)');
+        flag('error', 'not found in Home Assistant; no forecast can be made from a formula that uses it');
       } else {
         if (!Number.isFinite(Number.parseFloat(state.state))) {
           flag('warning', `current state is ${JSON.stringify(state.state)}, not a number`);

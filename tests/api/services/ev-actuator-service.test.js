@@ -1655,6 +1655,314 @@ describe('ev-actuator — a car that refuses the first start of a block', () => 
   });
 });
 
+describe('ev-actuator — the Stop button and a charge that somebody else started', () => {
+  const MIN = 60_000;
+  let t;
+  let mode;     // what the buttons say
+  let planned;  // the plan wants to charge
+  let car;      // { on, awake, soc, plugged }: what the car really does; plugged null: the sensor says nothing
+  let ha;       // { sw, soc } as shown, and `seen`: the switch and the level at its last look at the car
+  let answers;  // what comes of the next commands: 'fails' | 'fails late' | 'skipped'; nothing: it works
+  let log;      // [minute, service] of every call
+
+  beforeEach(async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    t = NOW;
+    mode = 'auto';
+    planned = false;
+    car = { on: false, awake: true, soc: 50, plugged: true };
+    ha = { sw: 'off', soc: 50, seen: { sw: 'off', soc: 50 } };
+    answers = () => undefined;
+    log = [];
+    getLastPlan.mockImplementation(() => plan({ computedAtMs: t }));
+    computeEvDecision.mockImplementation(async () => {
+      const base = { plugConnected: car.plugged, liveSoc_percent: ha.soc, targetSoc_percent: 80 };
+      if (car.plugged === false) return decision({ ...base, mode: 'idle' });
+      if (mode === 'stop') return decision({ ...base, mode: 'manual_stop' });
+      return decision({ ...base, ...(mode === 'charge' || planned ? { is_charging: true, ev_charge_A: 16 } : {}) });
+    });
+    fetchHaEntityState.mockImplementation(async () => ({ state: ha.sw }));
+    callHaService.mockImplementation(async ({ service }) => {
+      log.push([minute(), service]);
+      const answer = answers(log.length);
+      if (answer === 'skipped') return; // Home Assistant skips an entity that is unavailable, and answers 200
+      if (answer !== 'fails') {
+        car.on = service === 'turn_on';
+        car.awake = true;
+        ha.sw = car.on ? 'on' : 'off'; // at once, without looking at the car
+      }
+      if (answer) throw new Error('returned 500');
+    });
+    await tick(); // seed: off
+  });
+
+  afterEach(() => {
+    callHaService.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  const minute = () => (t - NOW) / MIN;
+  const tick = async () => { const r = await runActuatorTick(t); t += MIN; return r; };
+  const ticks = async (n) => { let r; for (let i = 0; i < n; i++) r = await tick(); return r; };
+  const stops = () => log.filter(([, s]) => s === 'turn_off').map(([m]) => m);
+  /** Home Assistant looks at the car. Asleep, it can't be seen, and Home Assistant shows what it saw last. */
+  const look = () => {
+    if (car.awake) ha.seen = { sw: car.on ? 'on' : 'off', soc: car.soc };
+    Object.assign(ha, ha.seen);
+  };
+  /** The car starts by itself, or in its own app. */
+  const begin = () => { Object.assign(car, { on: true, awake: true }); look(); };
+
+  it('is stopped by the tick of the button, and that is all', async () => {
+    begin();
+    expect(await ticks(20)).toMatchObject({ status: 'contention', wrote: false });
+    mode = 'stop';
+    expect(await tick()).toMatchObject({ wrote: true, commanded: { on: false } });
+    expect(car.on).toBe(false);
+    expect(await tick()).toMatchObject({ status: 'ok', wrote: false, observed: { on: false } });
+    await ticks(600);
+    expect(log).toEqual([[21, 'turn_off']]);
+  });
+
+  it('is stopped when it begins while Stop is on, every time', async () => {
+    mode = 'stop';
+    await ticks(60);
+    begin();
+    await ticks(60);
+    begin();
+    await ticks(60);
+    expect(log).toEqual([[61, 'turn_off'], [121, 'turn_off']]);
+  });
+
+  it('is left alone in Auto, and in Charge', async () => {
+    begin();
+    await ticks(30);
+    mode = 'charge';
+    await ticks(30);
+    expect(stops()).toEqual([]);
+  });
+
+  it.each([
+    ['off', { plugged: false }], ['unknown', { plugged: null }],
+  ])('is left alone while the plug is %s: the car can be somewhere else', async (_, plug) => {
+    begin();
+    mode = 'stop';
+    Object.assign(car, plug);
+    await ticks(60);
+    expect(log).toEqual([]);
+    car.plugged = true;
+    await tick();
+    expect(log).toEqual([[61, 'turn_off']]);
+  });
+
+  it.each(['unknown', 'unavailable'])('nothing is sent while the switch is %s', async (state) => {
+    begin();
+    mode = 'stop';
+    ha.sw = state;
+    await ticks(60);
+    expect(log).toEqual([]);
+    look();
+    await tick();
+    expect(log).toEqual([[61, 'turn_off']]);
+  });
+
+  describe('a stop that comes to nothing is sent again after the usual growing wait', () => {
+    it.each([
+      ['refused', 'fails', 'returned 500'],
+      ['accepted, but the switch stays on', 'skipped', 'accepted, but the switch still shows "on"'],
+    ])('%s', async (_, answer, error) => {
+      begin();
+      mode = 'stop';
+      answers = () => answer;
+      await ticks(2);
+      expect(await tick()).toMatchObject({ status: 'error', wrote: false, error, reason: 'turn_off failed 2x → next try in 1 min' });
+      await ticks(10 * 60);
+      expect(stops().slice(0, 6)).toEqual([1, 2, 4, 8, 13, 18]);
+      expect(stops().length).toBeLessThan(125);
+      // It can be stopped again: at most five minutes later it is.
+      answers = () => undefined;
+      const back = minute();
+      await ticks(5);
+      expect(car.on).toBe(false);
+      const n = log.length;
+      await ticks(60);
+      expect(log.length).toBe(n);
+      expect(stops().at(-1)).toBeLessThan(back + 5);
+    });
+
+    it('also when the one is refused and the other comes to nothing', async () => {
+      begin();
+      mode = 'stop';
+      answers = (n) => (n % 2 ? 'fails' : 'skipped');
+      await ticks(60);
+      expect(stops().slice(0, 6)).toEqual([1, 2, 4, 8, 13, 18]);
+    });
+
+    it('not when it worked but the answer got lost', async () => {
+      begin();
+      mode = 'stop';
+      answers = () => 'fails late';
+      await ticks(60);
+      expect(log).toEqual([[1, 'turn_off']]);
+    });
+
+    it('nor for a car that has left meanwhile, and charges somewhere else', async () => {
+      begin();
+      mode = 'stop';
+      answers = () => 'fails';
+      await ticks(3);
+      car.plugged = false;
+      await ticks(60);
+      expect(stops()).toEqual([1, 2]);
+    });
+  });
+
+  it('a stop of a charge of our own that was skipped is sent again as well', async () => {
+    planned = true;
+    await ticks(10);
+    mode = 'stop';
+    answers = () => 'skipped';
+    await tick();
+    answers = () => undefined;
+    await ticks(10);
+    expect(stops()).toEqual([11, 12]);
+    expect(car.on).toBe(false);
+  });
+
+  it('but in Auto it is not, as before', async () => {
+    planned = true;
+    await ticks(10);
+    planned = false;
+    answers = () => 'skipped';
+    await ticks(60);
+    expect(stops()).toEqual([11]);
+  });
+
+  describe('a sleeping car whose switch still shows an old "on"', () => {
+    /** Home Assistant last saw it charge; it stopped and fell asleep before the next look. */
+    beforeEach(async () => {
+      begin();
+      await tick();
+      Object.assign(car, { on: false, awake: false });
+      look();
+      mode = 'stop';
+      await ticks(2);
+      expect(log).toEqual([[2, 'turn_off']]); // it wakes the car, once
+      expect(ha.sw).toBe('off');
+    });
+
+    it('shows it again when the car sleeps before the next look: it is not woken a second time', async () => {
+      await ticks(5);
+      car.awake = false;
+      look();
+      expect(ha.sw).toBe('on');
+      await ticks(10 * 60);
+      expect(stops()).toEqual([2]);
+    });
+
+    it('nor when the level cannot be read for a while, or the integration drops out', async () => {
+      await ticks(5);
+      car.awake = false;
+      ha.sw = 'unavailable';
+      await ticks(20);
+      look();
+      await ticks(5);
+      ha.soc = null;
+      await ticks(5);
+      look();
+      await ticks(60);
+      expect(stops()).toEqual([2]);
+    });
+
+    it('but a charge that somebody starts just after the stop is stopped, once the level tells it from the old one', async () => {
+      await ticks(3);
+      begin();
+      await ticks(10);
+      expect(stops()).toEqual([2]);
+      car.soc = 52;
+      look();
+      await ticks(30);
+      expect(stops()).toEqual([2, 17]);
+    });
+
+    it('at once when the level has changed already', async () => {
+      await ticks(3);
+      car.soc = 51;
+      begin();
+      await ticks(30);
+      expect(stops()).toEqual([2, 7]);
+    });
+
+    it('and at once when the switch has shown "off" for so long that Home Assistant has looked since', async () => {
+      look();
+      await ticks(12);
+      begin();
+      await ticks(30);
+      expect(stops()).toEqual([2, 16]);
+    });
+
+    it.each([
+      ['the button is pressed again', async () => { mode = 'auto'; await tick(); mode = 'stop'; }],
+      ['the car was unplugged for a moment', async () => { car.plugged = false; await tick(); car.plugged = true; }],
+    ])('and when %s', async (_, happens) => {
+      await ticks(3);
+      await happens();
+      begin();
+      await ticks(30);
+      expect(stops()).toEqual([2, 8]);
+    });
+  });
+
+  it('after a settings save, which starts afresh, nothing is taken for an old "on" any more', async () => {
+    begin();
+    mode = 'stop';
+    await ticks(3);
+    resetEvActuatorState();
+    await tick();
+    begin();
+    await tick();
+    expect(stops()).toEqual([1, 5]);
+  });
+
+  it('a new start of our own that got no answer stays watched after the button, also back in Auto', async () => {
+    planned = true;
+    await ticks(3);
+    car.on = false; // by itself
+    look();
+    answers = () => 'fails';
+    await ticks(6);
+    expect(log.filter(([, s]) => s === 'turn_on').length).toBe(2);
+    answers = () => undefined;
+    mode = 'stop';
+    await tick();
+    planned = false;
+    mode = 'auto';
+    await tick();
+    const before = stops().length;
+    begin(); // it takes effect only now
+    await tick();
+    expect(stops().length).toBe(before + 1);
+    expect(car.on).toBe(false);
+  });
+
+  it('is not taken for a charge that stopped by itself: no new start and no message, and after Auto the plan is followed', async () => {
+    planned = true;
+    await ticks(3);
+    const starts = () => log.filter(([, s]) => s === 'turn_on').length;
+    mode = 'stop';
+    await ticks(15);
+    begin(); // in the app
+    await ticks(30);
+    expect(starts()).toBe(1);
+    expect(stops()).toEqual([4, 19]);
+    mode = 'auto';
+    await ticks(30);
+    expect(starts()).toBe(2);
+    expect(log.at(-1)).toEqual([49, 'turn_on']);
+    expect(updateEvAlarm.mock.calls.filter(([, news]) => news && news !== 'over')).toEqual([]);
+  });
+});
+
 describe('ev-actuator — control loop lifecycle', () => {
   beforeEach(() => {
     vi.useFakeTimers();

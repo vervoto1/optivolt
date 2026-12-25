@@ -35,6 +35,9 @@ vi.mock('../../../api/services/prediction-adjustment-store.ts', () => ({
   loadActiveAdjustmentsAndPrune: vi.fn(async () => ({ adjustments: [] })),
 }));
 
+vi.mock('../../../api/services/sensor-alarm.ts', async (importOriginal) => ({ ...await importOriginal(), updateSensorAlarm: vi.fn() }));
+
+import { MissingSensorError, updateSensorAlarm } from '../../../api/services/sensor-alarm.ts';
 import {
   buildPredictionRunConfig,
   executePredictionValidation,
@@ -471,6 +474,41 @@ describe('runCombinedPredictionForecast', () => {
 
     expect(warnSpy).toHaveBeenCalledWith('[predict] forecast persistence failed:', 'weird');
     warnSpy.mockRestore();
+  });
+});
+
+describe('runCombinedPredictionForecast without data from a sensor', () => {
+  const error = new MissingSensorError('load', [{ id: 'sensor.solar', name: 'Solar', sinceMs: null, isMissing: true }]);
+  const cfg = makeConfig({ pvConfig: { latitude: 51, longitude: 3 } });
+  const pv = { forecast: makeSeries(), points: [], recent: [], metrics: {} };
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    runLoadForecast.mockRejectedValue(error);
+    runPvForecast.mockResolvedValue(pv);
+  });
+
+  it('keeps the stored load, stores the other forecast and says which sensor it is', async () => {
+    const stored = (await loadData()).load;
+    const result = await runCombinedPredictionForecast(cfg, 'forecast/now');
+    expect(result.load).toBeNull();
+    expect(saveData.mock.calls[0][0]).toMatchObject({ load: stored, pv: pv.forecast });
+    expect(updateSensorAlarm.mock.calls).toEqual([[
+      expect.objectContaining({ dataSources: { load: 'api', pv: 'api' } }),
+      { status: 'rejected', reason: error },
+      { status: 'fulfilled', value: pv },
+    ]]);
+  });
+
+  it('says nothing for a preview', async () => {
+    await runCombinedPredictionForecast(cfg, 'forecast', { persist: false });
+    expect(updateSensorAlarm).not.toHaveBeenCalled();
+  });
+
+  it('gives the caller of a single forecast the reason', async () => {
+    await expect(executeLoadForecast(cfg, 'load/forecast')).rejects.toBe(error);
+    expect(error).toMatchObject({ statusCode: 422, expose: true });
   });
 });
 

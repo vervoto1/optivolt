@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.98 - 2026-12-25
+
+**After the update**
+
+- **Nothing to do.** No setting changes.
+
+**Car**
+
+- **The Stop button now stops the car, whoever started the charge.** OptiVolt used to send a stop only when it believed that it had started the charge itself. When the car had started by itself on plug-in, or somebody had started it in the car's app, the page said "Stopped" and the car went on at full power to its own limit.
+  - Stop works at once, and for as long as it is on: a charge that somebody starts later is stopped as soon as Home Assistant shows it, which can take up to ten minutes for a charge that was started in the car's app.
+  - A stop that fails, or that the switch doesn't follow, is sent again after 1, 2, 4 and then every 5 minutes, like every other command.
+  - A charge that OptiVolt did not start is stopped only while Home Assistant shows that the car is plugged in at home. It can be charging somewhere else. Nothing is sent for it while the plug or the switch can't be read.
+  - A sleeping car can still show an old "on". It gets one stop, which wakes it, and is then left to sleep. If you start the charge in the app within 12 minutes after a stop, it can take about 12 minutes before it is stopped again.
+- **In Auto and Charge nothing changes.** A charge that somebody else started is still left alone there, and the commands and their times are the same.
+
+**Forecast**
+
+- **A sensor without data no longer spoils the load forecast in silence.** OptiVolt works out what the house uses from several energy sensors. One that had no data counted as 0. After renaming a sensor in Home Assistant the forecast was wrong at once, after a sensor went silent it took from a day and a half (with one week of history) to two weeks (with four). It could be 3 kW too low in the evening or 16 kW too high at night. Often there was no plan at all ("Infeasible"), and nothing said why.
+  - **An hour in which a sensor has no data is now left out,** instead of counting as 0. The forecast is made from the other days. How long that goes well depends on the history that is used: about six days with one week, almost four weeks with four. The automatic strategy selection can change that number. The hour in which the sensor comes back is left out too, because it holds the energy of the whole gap.
+  - **When too little is left, the last good forecast stays.** A wrong one is never stored over it. After a rename that is the case at once: with the multi-day horizon, planning then goes on for four to five days on the last good forecast, without it until the end of the day or of tomorrow. After a long silence the last good forecast ends sooner: with one week of history, planning stops after about six and a half days.
+  - The same goes for the solar forecast and its sensors, for the comparison and for the automatic strategy selection.
+- **You are told which sensor it is:** one notification in Home Assistant with its name and entity id, and one message on your phone when an alarm service is set. It comes when a sensor has had no data for a day while others had, or has none at all. It goes away by itself when the sensor is back. A restart of Home Assistant or a gap of a few hours gives no message.
+- **After choosing a new entity for the same device, the forecast is right.** Until now the time before its first data counted as 0, which made the forecast wrong for days or weeks. Now that time is unknown, and there is a forecast again once the new entity has a day of data. A device that is really new, such as a charger installed last week, still counts as 0 before that, so no history is lost.
+- **Check sensors in Home Assistant** now says about a missing entity that no forecast can be made with it.
+- With data from all sensors, every forecast is the same as before.
+
 ## 0.7.97 - 2026-12-25
 
 **After the update**

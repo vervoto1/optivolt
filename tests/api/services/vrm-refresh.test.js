@@ -43,6 +43,9 @@ vi.mock('../../../api/services/price-forecast-service.ts', () => ({
   maybeRefreshPriceForecast: vi.fn(() => new Promise(() => {})), // never settles: the refresh must not wait on it
 }));
 
+vi.mock('../../../api/services/sensor-alarm.ts', async (importOriginal) => ({ ...await importOriginal(), updateSensorAlarm: vi.fn() }));
+
+const { MissingSensorError, updateSensorAlarm } = await import('../../../api/services/sensor-alarm.ts');
 const { maybeRefreshPriceForecast } = await import('../../../api/services/price-forecast-service.ts');
 const { refreshSeriesFromVrmAndPersist, refreshSettingsFromVrmAndPersist } = await import(
   '../../../api/services/vrm-refresh.ts'
@@ -696,6 +699,32 @@ describe('refreshSeriesFromVrmAndPersist — API data sources', () => {
     expect(saveData.mock.calls[0][0].pv).toEqual(baseData.pv);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('PV forecast skipped'));
     errorSpy.mockRestore();
+  });
+
+  it('keeps data.load when a sensor has no data, asks once, and says which one without waiting for it', async () => {
+    const settings = { ...baseSettings, dataSources: { load: 'api', pv: 'api', prices: 'vrm', soc: 'mqtt' }, haUrl: 'http://ha.local', haToken: 'token123' };
+    loadSettings.mockResolvedValue(settings);
+    const error = new MissingSensorError('load', [{ id: 'sensor.solar', name: 'Solar', sinceMs: null, isMissing: true }]);
+    runForecast.mockRejectedValue(error);
+    const pv = { forecast: { start: '2024-01-02T00:00:00.000Z', step: 15, values: [150, 200] } };
+    runPvForecast.mockResolvedValue(pv);
+    updateSensorAlarm.mockReturnValueOnce(new Promise(() => {}));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await refreshSeriesFromVrmAndPersist();
+
+    expect(runForecast).toHaveBeenCalledTimes(1);
+    expect(saveData.mock.calls[0][0].load).toEqual(baseData.load);
+    expect(saveData.mock.calls[0][0].pv).toEqual(pv.forecast);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('keeping stale data'), expect.stringContaining('Solar (sensor.solar)'));
+    expect(updateSensorAlarm.mock.calls).toEqual([[settings, { status: 'rejected', reason: error }, { status: 'fulfilled', value: pv }]]);
+    errorSpy.mockRestore();
+  });
+
+  it('ends the message about a sensor when neither series is made here any more', async () => {
+    loadSettings.mockResolvedValue({ ...baseSettings });
+    await refreshSeriesFromVrmAndPersist();
+    expect(updateSensorAlarm.mock.calls).toEqual([[{ ...baseSettings }]]);
   });
 
   it('retries and keeps existing data.pv when runPvForecast keeps failing', async () => {

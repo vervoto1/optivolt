@@ -20,6 +20,7 @@ import { loadData, updateData } from './data-store.ts';
 import { loadSettings } from './settings-store.ts';
 import { applyPredictionAdjustmentsToSeries, pruneExpiredPredictionAdjustments } from './prediction-adjustments.ts';
 import { loadActiveAdjustmentsAndPrune } from './prediction-adjustment-store.ts';
+import { updateSensorAlarm } from './sensor-alarm.ts';
 
 /**
  * The stored prediction config plus the HA connection and, when set, the
@@ -95,15 +96,19 @@ export async function runCombinedPredictionForecast(
   endpoint: string,
   { persist = true }: { persist?: boolean } = {},
 ) {
-  const [loadResult, pvResult] = await Promise.all([
-    executeLoadForecast(config, endpoint).catch(handleCombinedForecastError('load', endpoint)),
-    executePvForecast(config, endpoint).catch(handleCombinedForecastError('pv', endpoint)),
+  const outcomes = await Promise.allSettled([
+    executeLoadForecast(config, endpoint),
+    executePvForecast(config, endpoint),
   ]);
+  const loadResult = forecastOrNull(outcomes[0], 'load', endpoint);
+  const pvResult = forecastOrNull(outcomes[1], 'pv', endpoint);
   let adjustments: ReturnType<typeof pruneExpiredPredictionAdjustments>['adjustments'] = [];
   try {
     adjustments = persist
       ? await persistForecastAndPrune({ load: loadResult?.forecast, pv: pvResult?.forecast })
       : pruneExpiredPredictionAdjustments(await loadData()).adjustments;
+    // A preview (persist: false) tells nobody anything.
+    if (persist) void updateSensorAlarm(await loadSettings(), ...outcomes);
   } catch (err) {
     console.warn(
       `[predict] forecast ${persist ? 'persistence' : 'adjustment read'} failed:`,
@@ -239,11 +244,10 @@ function assertHaConnection(config: PredictionRunConfig): void {
   );
 }
 
-function handleCombinedForecastError(type: string, logLabel: string = 'combined') {
-  return (err: Error) => {
-    console.warn(`[predict] ${type} forecast failed in ${logLabel}:`, err.message);
-    return null;
-  };
+function forecastOrNull<T>(outcome: PromiseSettledResult<T>, type: string, logLabel: string): T | null {
+  if (outcome.status === 'fulfilled') return outcome.value;
+  console.warn(`[predict] ${type} forecast failed in ${logLabel}:`, (outcome.reason as Error).message);
+  return null;
 }
 
 function applyForecastAdjustments<T extends { forecast?: TimeSeries } | null>(

@@ -1,5 +1,5 @@
 /**
- * How the alarms (plan-alarm.ts, ev-alarm.ts) reach the owner: a Home Assistant
+ * How the alarms (plan-alarm.ts, owner-alarm.ts) reach the owner: a Home Assistant
  * notification, and a message to the phone when a notify service is set.
  */
 import type { Settings } from '../types.ts';
