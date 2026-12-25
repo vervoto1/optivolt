@@ -15,6 +15,7 @@ import {
   mergeSettings, normalizeSettings, sanitizeSettingsResponse, validateSettingsPatch,
 } from '../../api/services/settings-schema.ts';
 import defaultSettings from '../../api/defaults/default-settings.json';
+import { edit } from './person.js';
 
 const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../app/index.html'), 'utf8');
 
@@ -55,8 +56,7 @@ afterEach(() => {
 });
 
 async function type(name, value) {
-  els[name].value = value;
-  els[name].dispatchEvent(new Event('input', { bubbles: true }));
+  edit(els[name], value);
   await controller.persistConfig();
 }
 
@@ -71,12 +71,12 @@ describe('a refused settings save on the real page', () => {
 
   it.each([
     ['bccReduce', '35', 'batteryChargeControl.reduceVoltage (35) must be between 2.5 and 3.65 V'],
-    ['bccEmergency', '', 'batteryChargeControl.emergencyVoltage (0) must be between 2.5 and 3.65 V'],
+    ['bccEmergency', '0', 'batteryChargeControl.emergencyVoltage (0) must be between 2.5 and 3.65 V'],
     ['bccRestore', '3.6', 'batteryChargeControl.restoreVoltage (3.6) must be below batteryChargeControl.reduceVoltage (3.5)'],
-    ['shoreOptMaxShoreA', '', 'shoreOptimizer.maxShoreA (0) must be above shoreOptimizer.minShoreA (0)'],
+    ['shoreOptMaxShoreA', '0', 'shoreOptimizer.maxShoreA (0) must be above shoreOptimizer.minShoreA (0)'],
     ['shoreOptMinShoreA', '40', 'shoreOptimizer.minShoreA (40) must be between 0 and 25 A'],
     ['maxsoc', '5', 'maxSoc_percent (5) must not be below minSoc_percent (20)'],
-    ['etaD', '', 'dischargeEfficiency_percent must be a number between 1 and 100'],
+    ['etaD', '0', 'dischargeEfficiency_percent must be a number between 1 and 100'],
     ['evMinChargeCurrent', '99', 'evMinChargeCurrent_A (99) must not be above evMaxChargeCurrent_A (16)'],
     ['rebalanceHoldHours', '40', 'rebalanceHoldHours must be a number between'],
     ['haUrl', 'http://ha', 'haUrl must be a Home Assistant websocket URL'],
@@ -137,10 +137,8 @@ describe('the settings cards on the Predictions tab', () => {
     vi.unstubAllGlobals();
   });
 
-  async function edit(id, value) {
-    const el = document.getElementById(id);
-    el.value = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+  async function editById(id, value) {
+    edit(document.getElementById(id), value);
     await vi.advanceTimersByTimeAsync(700);
   }
   const refuse = (error) => () => ({ ok: false, status: 400, text: async () => JSON.stringify({ error }) });
@@ -150,19 +148,19 @@ describe('the settings cards on the Predictions tab', () => {
     ['autosel-window-days', '14'],
   ])('%s: a refused save shows in the bar until it is saved', async (id, value) => {
     answer = refuse('refused by the server');
-    await edit(id, value);
+    await editById(id, value);
     expect(bar().hidden).toBe(false);
     expect(bar().textContent).toBe('Settings not saved: refused by the server');
 
     answer = () => ({ ok: true, status: 200, text: async () => '{}' });
-    await edit(id, value);
+    await editById(id, value);
     expect(bar().hidden).toBe(true);
     expect(bar().textContent).toBe('');
   });
 
   it('keeps a refusal on the bar while another form saves', async () => {
     answer = refuse('card refused');
-    await edit('adaptive-min-days', '5');
+    await editById('adaptive-min-days', '5');
     const saved = controller.persistConfig();
     await vi.advanceTimersByTimeAsync(1000);
     await saved;

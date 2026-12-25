@@ -3,7 +3,8 @@
 // and the prediction settings. Like the rest of the page they must not undo a change from elsewhere,
 // here also one of the auto-selector, which switches the strategy on the server by itself.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { edit, fakeServer, pageHtml } from './settings-pages.js';
+import { edit, leave as leaveField, typeIn } from './person.js';
+import { fakeServer, pageHtml } from './settings-pages.js';
 
 const STORED = {
   activeType: 'historical',
@@ -16,6 +17,7 @@ const STORED = {
 };
 
 let server;
+let listeners; // on the document, which outlives a page here
 const $ = (id) => document.getElementById(id);
 const bar = () => $('save-status').textContent;
 const type = (id, value) => edit($(id), value);
@@ -37,9 +39,13 @@ beforeEach(() => {
   }, STORED);
   vi.stubGlobal('fetch', (...args) => server.fetch(...args));
   vi.resetModules();
+  listeners = [];
+  const add = document.addEventListener.bind(document);
+  vi.spyOn(document, 'addEventListener').mockImplementation((...args) => { listeners.push(args); add(...args); });
 });
 
 afterEach(() => {
+  for (const args of listeners) document.removeEventListener(...args);
   document.documentElement.innerHTML = '<head></head><body></body>';
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -166,8 +172,8 @@ it('a card that could not read its settings stores the default that somebody cho
 
 it('a card shows what the server made of a number once the cursor leaves it', async () => {
   await CARDS[1].open();
-  focus('autosel-window-days');
-  type('autosel-window-days', '5'); // on the way to 50
+  typeIn($('autosel-window-days'), '5');
+  $('autosel-window-days').dispatchEvent(new Event('change', { bubbles: true })); // Enter
   await saved();
   expect(server.settings.predictionAutoSelect.windowDays).toBe(14);
   expect($('autosel-window-days').value).toBe('5');
@@ -245,8 +251,9 @@ describe('the prediction settings', () => {
     await open();
     elsewhere('pvConfig.latitude', 52.5);
     elsewhere('historicalPredictor.lookbackWeeks', 6);
-    const expected = structuredClone(server.prediction);
-    $('pred-load-forecast').click();
+    const expected = change(server.prediction, 'pvConfig.pvMode', 'hybrid');
+    type('pred-pv-mode', 'hybrid');
+    $('pred-load-forecast').click(); // takes the edit along
     await saved();
     expect(server.posts()).toHaveLength(1);
     expect(server.prediction).toEqual(expected);
@@ -291,6 +298,16 @@ describe('the prediction settings', () => {
     type('pred-pv-sensor', 'Solar Generation');
     await saved();
     expect(server.prediction.pvConfig).toEqual({ ...pvConfig, historyDays: 30, pvSensor: 'Solar Generation' });
+  });
+
+  it('that sensor can also be the very first thing somebody chooses', async () => {
+    const sensors = [...STORED.sensors, { id: 'sensor.solar', name: 'Solar Generation' }];
+    const pvConfig = { ...STORED.pvConfig, pvSensor: 'Gone' };
+    server.prediction = { ...server.prediction, sensors, pvConfig };
+    await open();
+    type('pred-pv-sensor', 'Solar Generation');
+    await saved();
+    expect(server.prediction.pvConfig).toEqual({ ...pvConfig, pvSensor: 'Solar Generation' });
   });
 
   it('stores nothing when a login page answers the read', async () => {
@@ -360,13 +377,26 @@ describe('the prediction settings', () => {
 
   it('the field with the cursor in it is left alone until the cursor leaves it', async () => {
     await open();
-    focus('pred-pv-lat');
     elsewhere('pvConfig.latitude', 52.5);
-    type('pred-pv-history', '30');
+    type('pred-pv-mode', 'hybrid');
+    focus('pred-pv-lat');
     await saved();
     expect($('pred-pv-lat').value).toBe('51');
     $('pred-pv-lat').blur();
     expect($('pred-pv-lat').value).toBe('52.5');
+  });
+
+  it('a field that is left after two answers shows the last one', async () => {
+    await open();
+    focus('pred-pv-lat');
+    for (const [latitude, mode] of [[52.5, 'hybrid'], [53, '15min']]) {
+      elsewhere('pvConfig.latitude', latitude);
+      type('pred-pv-mode', mode);
+      await saved();
+    }
+    expect($('pred-pv-lat').value).toBe('51');
+    $('pred-pv-lat').blur();
+    expect($('pred-pv-lat').value).toBe('53');
   });
 
   it('a sensor added elsewhere can be chosen, and the chosen ones stay', async () => {
@@ -450,4 +480,190 @@ describe('the prediction settings', () => {
     });
   });
 
+});
+
+// An emptied number field is somebody who is about to type another number (see settings-emptied.test.js).
+describe('an emptied number field', () => {
+  const NEIGHBOURS = { pred: ['pred-pv-mode', 'hybrid'], adaptive: ['adaptive-mode', 'suggest'], autosel: ['autosel-metric', 'rmse'] };
+  let form;
+  const before = () => structuredClone({ settings: server.settings, prediction: server.prediction });
+  const saves = () => server.requests.filter(({ path }) => path === '/settings' || path === '/predictions/config').map(({ method }) => method);
+
+  async function open(prediction) {
+    if (prediction) server.prediction = prediction;
+    form = await import('../../app/src/predictions/config-form.js');
+    await form.hydratePredictionForm();
+    form.wirePredictionForm({ onForecastAll: () => form.savePredictionFormToServer(), onPvForecast: vi.fn(), onForecastResolutionChange: vi.fn() });
+    await (await import('../../app/src/predictions/adaptive-learning.js')).initAdaptiveLearning();
+    await vi.runAllTimersAsync();
+    server.requests.length = 0;
+  }
+  async function leave(id) {
+    leaveField($(id));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  const empty = (id) => typeIn($(id), '');
+
+  const numbers = [...pageHtml.matchAll(/<input[^>]*id="((?:pred|adaptive|autosel)-[^"]+)"[^>]*type="number"/g)].map(([, id]) => id);
+  it('are all in the list below', () => {
+    expect(numbers.sort()).toEqual([
+      'adaptive-min-days', 'autosel-min-improvement', 'autosel-window-days', 'pred-active-lookback', 'pred-fixed-load-w',
+      'pred-pv-history', 'pred-pv-lat', 'pred-pv-lon', 'pred-temp-bins', 'pred-temp-lookback',
+    ]);
+  });
+
+  it.each(numbers)('%s: is not saved, and shows the stored number again when it is left', async (id) => {
+    server.elsewhere('predictionAutoSelect', { windowDays: 21 }); // not one of the defaults
+    await open({ ...server.prediction, historicalPredictor: { ...STORED.historicalPredictor, lookbackWeeks: 6 }, temperaturePredictor: { ...STORED.temperaturePredictor, lookbackWeeks: 5, bins: 4 }, pvConfig: { ...STORED.pvConfig, historyDays: 30 } });
+    const [shows, stored, values] = [$(id).value, before(), form.readPredictionFormValues()];
+    empty(id);
+    await saved();
+    expect($(id).value).toBe(''); // he is still in it
+    expect(form.readPredictionFormValues()).toEqual(values);
+    await leave(id);
+    expect($(id).value).toBe(shows);
+    await saved();
+    expect(saves()).toEqual([]);
+    expect(before()).toEqual(stored);
+    expect([bar(), $('pred-status').textContent]).toEqual(['', '']);
+
+    // Emptied, and then another number, slowly.
+    empty(id);
+    await saved();
+    typeIn($(id), String(Number(shows) + 1));
+    await saved();
+    expect(saves()).toEqual([]);
+    await leave(id);
+    await saved();
+    expect(JSON.stringify(before())).not.toBe(JSON.stringify(stored));
+    expect($(id).value).toBe(String(Number(shows) + 1));
+
+    // Emptied, and then a neighbour.
+    const [neighbour, value] = NEIGHBOURS[id.split('-')[0]];
+    const next = before();
+    type(id, '');
+    type(neighbour, value);
+    await saved();
+    if (id.startsWith('pred')) next.prediction.pvConfig.pvMode = value;
+    else if (id.startsWith('adaptive')) next.settings.adaptiveLearning.mode = value;
+    else next.settings.predictionAutoSelect.metric = value;
+    expect(before()).toEqual(next);
+    expect($(id).value).toBe(String(Number(shows) + 1));
+  });
+
+  it('comes back with the save when nobody is in it', async () => {
+    await open();
+    type('pred-pv-history', '');
+    type('adaptive-min-days', '');
+    await saved();
+    expect([$('pred-pv-history').value, $('adaptive-min-days').value]).toEqual(['14', '7']);
+    expect(saves()).toEqual([]);
+  });
+
+  it('0 is still a number', async () => {
+    await open();
+    type('pred-fixed-load-w', '0');
+    type('pred-pv-lat', '0');
+    await saved();
+    expect(server.prediction).toMatchObject({ fixedPredictor: { load_W: 0 }, pvConfig: { latitude: 0 } });
+  });
+
+  it('digits that were deleted at once are not saved either, also when the field is left before the save', async () => {
+    await open();
+    typeIn($('pred-pv-history'), '1');
+    empty('pred-pv-history');
+    await leave('pred-pv-history');
+    expect($('pred-pv-history').value).toBe('14');
+    await saved();
+    expect(saves()).toEqual([]);
+  });
+
+  it('chooses no temperature predictor where none is stored', async () => {
+    const { temperaturePredictor: _none, ...prediction } = server.prediction;
+    await open(prediction);
+    type('pred-temp-bins', '');
+    type('pred-pv-mode', 'hybrid');
+    await saved();
+    expect(server.prediction).toEqual({ ...prediction, pvConfig: { ...STORED.pvConfig, pvMode: 'hybrid' } });
+    expect($('pred-temp-bins').value).toBe('3');
+  });
+
+  it.each([['Run', 'pred-load-forecast'], ['Run Comparison', 'pred-run-validation']])('%s goes on with the stored number, and saves nothing', async (_name, button) => {
+    await open();
+    const stored = before();
+    empty('pred-pv-history');
+    await leave('pred-pv-history');
+    $(button).click();
+    await saved();
+    expect(saves()).toEqual([]);
+    expect(before()).toEqual(stored);
+  });
+
+  it('Calibrate uses the stored number of days', async () => {
+    await open();
+    empty('adaptive-min-days');
+    $('adaptive-calibrate').click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.requests.map(({ path }) => path)).toContain('/plan-accuracy/calibrate?minDataDays=7');
+  });
+
+  it.each([
+    ['adaptive-min-days', '9', 'lost', '7'], ['adaptive-min-days', '9', 'unheard', '9'], ['pred-pv-history', '30', 'lost', '14'], ['pred-pv-history', '30', 'unheard', '30'],
+  ])('%s = %s that got %s: emptied then, it shows the %s that is stored', async (id, value, what, shows) => {
+    await open();
+    server.on = ({ method, path }) => (method === 'POST' && /settings|config/.test(path) ? what : undefined);
+    type(id, value);
+    await saved();
+    const stored = before();
+    server.on = () => undefined;
+    empty(id);
+    await leave(id);
+    await saved();
+    expect($(id).value).toBe(shows);
+    expect(before()).toEqual(stored);
+    expect(bar()).toBe('');
+  });
+
+  describe.each([
+    ['pred-pv-history', '30', '14', () => server.prediction.pvConfig.historyDays],
+    ['pred-active-lookback', '8', '4', () => server.prediction.historicalPredictor.lookbackWeeks], // sent only when it was chosen here
+    ['adaptive-min-days', '9', '7', () => server.settings.adaptiveLearning.minDataDays],
+    ['autosel-window-days', '21', '28', () => server.settings.predictionAutoSelect.windowDays],
+  ])('%s emptied and left while its save is under way', (id, value, old, number) => {
+    it.each([['is late', value], ['is lost', value], ['never came because the save got lost', old]])('and the answer %s: shows %s, which is stored', async (what, shows) => {
+      await open();
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const answer = { 'is lost': 'unheard', 'never came because the save got lost': 'lost' }[what] ?? { late: gate };
+      server.on = ({ method }) => (method === 'POST' ? gate.then(() => answer) : undefined);
+      type(id, value);
+      await saved();
+      empty(id);
+      await leave(id);
+      expect($(id).value).toBe(''); // it can't tell yet
+      await saved();
+      server.on = () => undefined;
+      release();
+      await vi.runAllTimersAsync();
+      expect([$(id).value, String(number())]).toEqual([shows, shows]);
+      // And an older number does not go along with a later change.
+      const [neighbour, other] = NEIGHBOURS[id.split('-')[0]];
+      type(neighbour, other);
+      await saved();
+      expect([$(id).value, String(number())]).toEqual([shows, shows]);
+    });
+  });
+
+  it('ends a number that was refused', async () => {
+    await open();
+    type('pred-temp-bins', '99');
+    await saved();
+    expect($('pred-status').textContent).toMatch(/^Save failed: temperaturePredictor.bins/);
+    empty('pred-temp-bins');
+    await leave('pred-temp-bins');
+    expect($('pred-temp-bins').value).toBe('3');
+    server.requests.length = 0;
+    await saved();
+    expect(saves()).toEqual([]);
+  });
 });

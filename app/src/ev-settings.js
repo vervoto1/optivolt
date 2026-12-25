@@ -1,4 +1,5 @@
 import { fetchHaEntityState } from "./api/api.js";
+import { fillControl } from "./form-save.js";
 import { carChargeLimit } from "./utils.js";
 
 const SENSOR_IND_BASE = "mt-1 block text-xs";
@@ -67,7 +68,7 @@ function applyCarChargeLimit(els, { force = false } = {}) {
   if (!force && document.activeElement === field) return;
   const rounded = String(Math.round(limit));
   if (field.value === rounded) return;
-  field.value = rounded;
+  fillControl(field, rounded);
   // Through the input event, like a user edit: saves the setting and re-solves.
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }

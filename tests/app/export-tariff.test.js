@@ -15,6 +15,7 @@ import { setDisplayTimeZone } from '../../app/src/time-zone.js';
 import { getElements, wireGlobalInputs } from '../../app/src/ui-binding.js';
 import { hydrateSettingsKeys, hydrateUI, snapshotUI } from '../../app/src/state.js';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
+import { edit } from './person.js';
 
 const SWITCH_MS = Date.parse('2026-12-31T23:00:00Z'); // 2027-01-01 00:00 CET
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -324,8 +325,7 @@ describe('export tariff settings on the real page', () => {
     const onInput = vi.fn(() => controller.queuePersistSnapshot());
     wireGlobalInputs(els, { onInput, onRun: vi.fn(), updateTerminalCustomUI: () => {} });
 
-    els.exportTariffFee.value = '0.75';
-    els.exportTariffFee.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(els.exportTariffFee, '0.75');
 
     await vi.waitFor(() => expect(saveConfig).toHaveBeenCalled());
     expect(saveConfig.mock.calls[0][0]).toEqual({ exportTariff: { ...TARIFF, fee_cents_per_kWh: 0.75 } });

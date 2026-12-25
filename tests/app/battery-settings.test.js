@@ -20,7 +20,7 @@ const BATTERY_INPUTS = `
   <input id="bcc-reduce">
   <input id="bcc-restore">
   <input id="bcc-stabilization">
-  <input id="bcc-levels">
+  <input id="bcc-levels" data-number-list>
   <div id="bcc-status"></div>
   <input type="checkbox" id="bbc-enabled">
   <input type="checkbox" id="bbc-dry-run">
@@ -62,10 +62,11 @@ describe('battery settings — hydrate ↔ snapshot roundtrip', () => {
     expect(snap.batteryBalanceControl).toEqual(balance);
   });
 
-  it('defaults the current-levels ladder when the field is empty', () => {
+  it.each(['', ' ', ', '])('keeps the stored current levels when the field is empty ("%s")', (empty) => {
     const els = getElements();
-    els.bccLevels.value = '';
-    expect(snapshotUI(els).batteryChargeControl.currentLevels).toEqual([400, 180, 50, 0]);
+    hydrateUI(els, { batteryChargeControl: { currentLevels: [300, 100, 0] } });
+    els.bccLevels.value = empty;
+    expect(snapshotUI(els).batteryChargeControl.currentLevels).toEqual([300, 100, 0]);
   });
 });
 

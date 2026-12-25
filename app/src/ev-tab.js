@@ -1,6 +1,7 @@
 import { SOLUTION_COLORS, toRGBA, drawEvPowerChart, drawEvSocChartTab } from "./charts.js";
 import { formatKWh, updateStackedBarContainer } from "./state.js";
 import { fetchEvStatus, fetchEvOverride, setEvOverride } from "./api/api.js";
+import { textOf } from "./form-save.js";
 import { effectiveTargetSoc, findEvTargetRow } from "./utils.js";
 import { fmtZonedDDMM, fmtZonedHHMM, fmtZonedWeekday, isZonedMidnight } from "./time-zone.js";
 
@@ -141,7 +142,7 @@ export function updateEvPanel(els, rows, summary, stepSize_m = 15, preview = nul
   }
 
   const evSettings = {
-    targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, els.evTargetSoc?.value),
+    targetSoc_percent: effectiveTargetSoc(els.evTargetSocEntityValue?.dataset.haState, textOf(els.evTargetSoc)),
     departureTime: readyBy,
   };
 

@@ -3,7 +3,7 @@ import { parseQuickSettingSelection, writeQuickSettingSelection } from "./optimi
 import { fmtZonedDDMM, fmtZonedHHMM, withDisplayTimeZone } from "./time-zone.js";
 import { EXPORT_TARIFF_DEFAULT_EFFECTIVE_FROM, updateExportTariffUI } from "./export-tariff.js";
 import { EXTENDED_HORIZON_DEFAULTS, updateExtendedHorizonUI } from "./extended-horizon.js";
-import { createShownValues } from "./form-save.js";
+import { createShownValues, fillControls, isTypingIn } from "./form-save.js";
 
 // ---------- UI <-> settings snapshot ----------
 /* v8 ignore start — all optional-chaining (?.) branches are untestable when els is always a complete DOM element map */
@@ -190,7 +190,7 @@ const SETTINGS_FIELDS = {
   // EV native-charging feature parity
   evStartTime: (els) => els.evStartTime?.value ?? '',
   evMinSoc_percent: (els) => num(els.evMinSoc?.value),
-  // Empty = leave it out: Number('') is 0, which would mean "always wait".
+  // Left out while nothing is stored: Number('') is 0, which would mean "always wait".
   evDeferMinSoc_percent: (els) => ((els.evDeferMinSoc?.value ?? '').trim() === '' ? undefined : num(els.evDeferMinSoc.value)),
   evApplyPriceLimit: (els) => !!els.evApplyPriceLimit?.checked,
   evMaxPrice_cents_per_kWh: (els) => num(els.evMaxPrice?.value),
@@ -219,12 +219,15 @@ const SETTINGS_FIELDS = {
   haToken: (els) => (els.haToken?.value ?? '') || undefined,
 };
 
+/** The form as it is now. A number field without a value counts as what is stored (see form-save.js). */
 export function snapshotUI(els) {
   const nextConfig = {};
+  const shown = shownValues(els);
+  const valueOf = (field, read) => (shown.hasNoValue(field) ? shown.storedValue(field) : read(els));
   for (const [key, spec] of Object.entries(SETTINGS_FIELDS)) {
     const value = typeof spec === "function"
-      ? spec(els)
-      : Object.fromEntries(Object.entries(spec).map(([name, read]) => [name, read(els)]));
+      ? valueOf(key, spec)
+      : Object.fromEntries(Object.entries(spec).map(([name, read]) => [name, valueOf(`${key}.${name}`, read)]));
     if (value !== undefined) nextConfig[key] = value;
   }
   return nextConfig;
@@ -239,8 +242,16 @@ export function settingsFields(key) {
 // What each form showed when it was last filled or saved; a save sends what differs from it.
 const shownByForm = new WeakMap();
 export function shownValues(els) {
-  if (!shownByForm.has(els)) shownByForm.set(els, createShownValues());
+  if (!shownByForm.has(els)) shownByForm.set(els, createShownValues((field) => numberControls(els, field)));
   return shownByForm.get(els);
+}
+
+// The controls of `field`, for the rule about numbers without a value. Of the CV thresholds only one
+// that is being typed: empty means there that there is no such threshold, and half of one waits for its
+// other number.
+function numberControls(els, field) {
+  const controls = [...(fieldControls(els).get(field) ?? [])].map((name) => els[name]);
+  return field === "cvPhase.thresholds" ? controls.filter(isTypingIn) : controls;
 }
 
 // For each field, the names of the els entries its reader touches.
@@ -305,7 +316,7 @@ export function hydrateSettingsKeys(els, settings, keys) {
     }
   }
   if (Object.keys(subset).length === 0) return;
-  fillForm(subset, settings);
+  fillControls(Object.values(subset), () => fillForm(subset, settings));
   shownValues(els).remember(snapshotUI(els), fields, settings);
   // fillForm derives these from the subset, which may lack the controls
   // they read or write; recompute them against the whole form.
@@ -316,7 +327,8 @@ export function hydrateSettingsKeys(els, settings, keys) {
 }
 
 export function hydrateUI(els, obj = {}) {
-  fillForm(els, obj);
+  fillControls(Object.values(els), () => fillForm(els, obj));
+  shownValues(els).hear(obj, Object.keys(SETTINGS_FIELDS).flatMap(settingsFields));
   shownValues(els).remember(snapshotUI(els), undefined, obj);
 }
 
@@ -808,16 +820,13 @@ function num(val) {
 }
 
 // Parse a CSV/space-separated current-levels string ("400, 180, 50, 0") into a
-// number array. Falls back to the default ladder when nothing valid is given so
-// the server never receives an empty (rejected) array.
+// number array. A part that is no level stays in it as it was typed: saveConfig
+// refuses it by name, where leaving it out would store the list without it.
 function parseLevels(val) {
-  const parsed = String(val ?? "")
+  return String(val ?? "")
     .split(/[\s,]+/)
-    .map(s => s.trim())
     .filter(s => s.length > 0)
-    .map(Number)
-    .filter(n => Number.isFinite(n) && n >= 0);
-  return parsed.length > 0 ? parsed : [400, 180, 50, 0];
+    .map(s => (Number(s) >= 0 && Number(s) < Infinity ? Number(s) : s));
 }
 
 function formatLevels(levels) {

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { edit } from './person.js';
 
 vi.mock('../../app/src/api/api.js', () => ({
   fetchPredictionConfig: vi.fn(),
@@ -354,7 +355,7 @@ describe('prediction config form', () => {
 
     wirePredictionForm({ onForecastAll: vi.fn(), onPvForecast: vi.fn(), onForecastResolutionChange: vi.fn() });
 
-    document.getElementById('pred-active-lookback').dispatchEvent(new Event('input', { bubbles: true }));
+    edit(document.getElementById('pred-pv-lat'), '52');
     await vi.advanceTimersByTimeAsync(700);
 
     expect(spy).toHaveBeenCalledWith('Failed to save prediction config:', expect.any(Error));

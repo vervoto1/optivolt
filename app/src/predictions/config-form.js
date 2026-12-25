@@ -1,5 +1,5 @@
 import { fetchPredictionConfig, savePredictionConfig } from '../api/api.js';
-import { createFormSave, notSent, putChanges } from '../form-save.js';
+import { createFormSave, fillControl, isEmptyNumber, notSent, putChanges, textOf } from '../form-save.js';
 import { debounce } from '../utils.js';
 import { initValidation, rerenderTable } from '../predictions-validation.js';
 import { getLastAutoSelectRun, initAutoSelect } from './auto-select.js';
@@ -141,6 +141,9 @@ function fillSensorSelects(config) {
   }
 }
 
+/** Emptying a number field chooses nothing. */
+const unlessEmptied = (mark) => ({ target }) => { if (!isEmptyNumber(target)) mark(); };
+
 export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastResolutionChange }) {
   const debouncedSave = debounce(savePredictionFormSilently, 600);
 
@@ -151,14 +154,14 @@ export function wirePredictionForm({ onForecastAll, onPvForecast, onForecastReso
 
   for (const id of STRATEGY_FIELD_IDS) {
     const el = document.getElementById(id);
-    el?.addEventListener('input', markStrategyDirty);
-    el?.addEventListener('change', markStrategyDirty);
+    el?.addEventListener('input', unlessEmptied(markStrategyDirty));
+    el?.addEventListener('change', unlessEmptied(markStrategyDirty));
   }
 
   for (const id of TEMPERATURE_FIELD_IDS) {
     const el = document.getElementById(id);
-    el?.addEventListener('input', markTemperatureInUse);
-    el?.addEventListener('change', markTemperatureInUse);
+    el?.addEventListener('input', unlessEmptied(markTemperatureInUse));
+    el?.addEventListener('change', unlessEmptied(markTemperatureInUse));
   }
 
   document.getElementById('pred-active-type')
@@ -372,8 +375,8 @@ export function readPredictionFormValues() {
 
   const pvConfig = {
     pvSensor: getVal('pred-pv-sensor') || 'Solar Generation',
-    // A blank field is null, never 0: (0, 0) is a real place, and the server
-    // rejects null so a cleared field can never overwrite the stored location.
+    // Without a stored location a blank field is null, never 0: (0, 0) is a
+    // real place, and the server rejects null.
     latitude: coordOrNull(getVal('pred-pv-lat')),
     longitude: coordOrNull(getVal('pred-pv-lon')),
     historyDays: parseInt(getVal('pred-pv-history'), 10) || 14,
@@ -451,11 +454,11 @@ function setComparisonStatus(msg, isError = false) {
 
 function setVal(id, value) {
   const el = document.getElementById(id);
-  if (el) el.value = value;
+  if (el) fillControl(el, value);
 }
 
 function getVal(id) {
-  return document.getElementById(id)?.value ?? '';
+  return textOf(document.getElementById(id)) ?? '';
 }
 
 function parseSilently(str) {

@@ -6,6 +6,7 @@ import {
 } from '../api/api.js';
 import { escapeHtml, fromDatetimeLocal, toDatetimeLocal } from '../utils.js';
 import { withDisplayTimeZone } from '../time-zone.js';
+import { fillControl } from '../form-save.js';
 import { buildTimeAxisFromTimestamps, getBaseOptions, renderChart, toRGBA, SOLUTION_COLORS } from '../charts.js';
 import { createTooltipHandler, fmtKwh, getChartAnimations, ttHeader, ttRow } from '../chart-tooltip.js';
 import {
@@ -552,7 +553,7 @@ function setEl(id, text) {
 
 function setVal(id, value) {
   const el = document.getElementById(id);
-  if (el) el.value = value;
+  if (el) fillControl(el, value);
 }
 
 function getVal(id) {

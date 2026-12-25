@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { edit } from './person.js';
 
 vi.mock('../../app/src/api/api.js', () => ({
   fetchAutoSelect: vi.fn(),
@@ -141,10 +142,9 @@ describe('auto-select.js', () => {
 
     it('saves the settings block (debounced) when a field changes, and warns on failure', async () => {
       await initAutoSelect();
-      document.getElementById('autosel-min-improvement').value = '12.5';
+      edit(document.getElementById('autosel-min-improvement'), '12.5');
       document.getElementById('autosel-window-days').value = 'abc';
       document.getElementById('autosel-enabled').dispatchEvent(new Event('change'));
-      document.getElementById('autosel-min-improvement').dispatchEvent(new Event('input'));
       expect(saveStoredSettings).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(700);
@@ -154,6 +154,7 @@ describe('auto-select.js', () => {
       });
 
       saveStoredSettings.mockRejectedValue(new Error('nope'));
+      document.getElementById('autosel-mode').value = 'suggest';
       document.getElementById('autosel-mode').dispatchEvent(new Event('change'));
       await vi.advanceTimersByTimeAsync(700);
       expect(warn).toHaveBeenCalledWith('Failed to save auto-select settings:', 'nope');

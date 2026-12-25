@@ -9,6 +9,7 @@
  */
 
 import { fetchAutoSelect, fetchStoredSettings, runAutoSelect } from '../api/api.js';
+import { textOf } from '../form-save.js';
 import { debounce } from '../utils.js';
 import { formatStrategy, isSameStrategy } from './strategy.js';
 import { setRunButtonsDisabled } from './run-buttons.js';
@@ -251,5 +252,5 @@ function setEl(id, text) {
 }
 
 function getVal(id) {
-  return document.getElementById(id)?.value ?? '';
+  return textOf(document.getElementById(id)) ?? '';
 }

@@ -11,6 +11,7 @@ import { getElements, wireGlobalInputs } from '../../app/src/ui-binding.js';
 import { hydrateSettingsKeys, hydrateUI, settingsKeysForElement, snapshotUI } from '../../app/src/state.js';
 import { createOptimizerController } from '../../app/src/optimizer-controller.js';
 import { initOptimizerQuickSettings } from '../../app/src/optimizer-quick-settings.js';
+import { edit } from './person.js';
 
 // Controls that save through their own handler rather than the
 // data-settings-input wiring: the kWh table toggle (onTableDisplayChange)
@@ -46,6 +47,8 @@ describe('settings edit tracking on the real page', () => {
   it('maps a control on the page to every saved settings key', () => {
     const els = loadPage();
     els.haToken.value = 'token'; // write-only: only in the snapshot when typed
+    // Nor does an empty number field say anything.
+    for (const el of Object.values(els)) if (el?.type === 'number') el.value ||= '1';
     const savedKeys = Object.keys(snapshotUI(els));
 
     const tracked = new Set();
@@ -107,8 +110,7 @@ describe('settings edit tracking on the real page', () => {
     const mirror = document.getElementById('optimizer-quick-maxDischargePower_W');
     expect(mirror).not.toBeNull();
 
-    mirror.value = '4000.6';
-    mirror.dispatchEvent(new Event('input', { bubbles: true }));
+    edit(mirror, '4000.6');
     expect(els.pdis.value).toBe('4000.6');
     await controller.persistConfig();
 

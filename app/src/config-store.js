@@ -1,5 +1,6 @@
 import { fetchStoredSettings, saveStoredSettings } from "./api/api.js";
-import { notSent, putChanges } from "./form-save.js";
+import { notSent, onlyFields, putChanges } from "./form-save.js";
+import { whenPageIsLeft } from "./page-left.js";
 
 // Load exactly what the API has; do not merge client defaults anymore.
 export async function loadInitialConfig() {
@@ -32,6 +33,13 @@ function refuseBalanceOrder({ batteryBalanceControl: block }, changed) {
   }
 }
 
+// The form keeps what it can't read as text (see parseLevels in state.js).
+function refuseUnreadableLevel({ batteryChargeControl: block }) {
+  const part = block?.currentLevels?.find((level) => typeof level === "string");
+  if (part === undefined) return;
+  throw Object.assign(new Error(`batteryChargeControl.currentLevels: "${part}" is not a number of 0 or higher`), { status: 400 });
+}
+
 /**
  * Save `config`, settings keys with their value on this page. Resolves to the
  * server's reply, `{ message, settings }`, where `settings` is the stored
@@ -42,19 +50,23 @@ function refuseBalanceOrder({ batteryBalanceControl: block }, changed) {
  * The block is still sent complete, because a server that fills gaps with
  * defaults must not get any. An error of the save then has the settings that
  * were read as `stored`.
+ *
+ * A page that is left can't wait for that read. It sends only the fields: the
+ * server puts them into the block as it has it then.
  */
 export async function saveConfig(config, changed) {
   if (!changed) return saveStoredSettings(config);
   let stored;
   try {
-    stored = await fetchStoredSettings({ strict: true });
+    stored = await Promise.race([fetchStoredSettings({ strict: true }), whenPageIsLeft]);
   } catch (error) {
     throw notSent(error);
   }
   try {
-    const complete = putChanges(stored, config, changed);
+    const complete = stored ? putChanges(stored, config, changed) : config;
     refuseBalanceOrder(complete, changed);
-    return await saveStoredSettings(complete);
+    refuseUnreadableLevel(complete);
+    return await saveStoredSettings(stored ? complete : onlyFields(config, changed));
   } catch (error) {
     throw Object.assign(error, { stored });
   }

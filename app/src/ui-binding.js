@@ -1,4 +1,5 @@
 import { initSharedCrosshairToggle } from "./charts/core.js";
+import { finishTyping } from "./form-save.js";
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -336,6 +337,7 @@ export function wireGlobalInputs(
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
+      finishTyping(); // the button takes the cursor out of the field only when it is on this tab
       // Visual feedback via focus, then click
       els.run?.focus();
       els.run?.click();

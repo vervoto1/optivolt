@@ -13,7 +13,7 @@ Browser modules providing UI logic, state management, charting, predictions, and
 |------|-------------|
 | `charts.js` | Chart.js rendering: power flows (stacked bar), SoC (line), prices (stepped), load/PV. Exports `SOLUTION_COLORS` |
 | `state.js` | UI-state binding: `snapshotUI()` captures form to config; `hydrateUI()` populates form; summary panel updates |
-| `form-save.js` | Saves only what was changed on this page: remembers per field what a form showed when it was last filled, and puts the changed fields into the block as the server has it now (used by `config-store.js`, `optimizer-controller.js` and the forms on the Predictions tab) |
+| `form-save.js` | Saves only what was changed on this page: remembers per field what a form showed when it was last filled, and puts the changed fields into the block as the server has it now. Also the one rule for number fields: a number counts once the person has left the field or pressed Enter (`finishTyping()`); until then, and when it is empty, nobody hears of it and `textOf()` gives the stored number (used by `config-store.js`, `optimizer-controller.js` and the forms on the Predictions tab). Code that writes in a number field does it through `fillControl()` or `fillControls()`: otherwise Ctrl+Z puts deleted text next to the new number |
 | `optimizer-controller.js` | Runs a solve, saves edited settings, draws a plan (`renderPlanResult()`), and follows the server's plans on an open page (`followServerPlans()`, read-only) |
 | `table.js` | Schedule table with color-coded flows, DESS mappings, time formatting. Uses `SOLUTION_COLORS`. `keepRowInPlace()` keeps the scroll position over a redraw |
 | `predictions.js` | Predictions tab: load/PV forecasting, config management, accuracy charts |
@@ -25,7 +25,9 @@ Browser modules providing UI logic, state management, charting, predictions, and
 | `extended-horizon.js` | Multi-day horizon card: defaults and the status line from `summary.extendedHorizon` (`describeExtendedHorizonStatus()`, `updateExtendedHorizonUI()`) |
 | `server-clock.js` | Server clock offset from the `Date` header of `GET /timezone` and `GET /calculate/last`: `serverNowMs()`, `syncServerClock()` |
 | `theme.js` | Dark mode toggle: localStorage persistence, system preference detection |
-| `utils.js` | Debounce helper for input throttling |
+| `typing-hint.js` | "press Enter to save" at the field with a number that doesn't count yet. Called only from `setTypingIn()` in `form-save.js` |
+| `page-left.js` | Leaving the page counts as leaving the field: ends the typing on `pagehide`, and tells `config-store.js` and `api/api.js` to send what is left in a way that outlives the page |
+| `utils.js` | `debounce()` for saves and plans after an edit, and `runWaiting()`, which does what is waiting at once |
 
 ## Subdirectories
 

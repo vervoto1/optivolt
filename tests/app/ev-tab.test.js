@@ -25,6 +25,7 @@ vi.mock('../../app/src/api/api.js', () => ({
 
 import { updateEvPanel, updateEvModeBadge, noChargingText } from '../../app/src/ev-tab.js';
 import { drawEvSocChartTab } from '../../app/src/charts.js';
+import { createShownValues } from '../../app/src/form-save.js';
 import { updateStackedBarContainer } from '../../app/src/state.js';
 import { fetchEvStatus } from '../../app/src/api/api.js';
 
@@ -274,6 +275,14 @@ describe('ev-tab.js', () => {
           departureTime: '2024-01-15T08:00:00.000Z',
         })
       );
+    });
+
+    it('goes on with the stored target while somebody has emptied its field', () => {
+      const els = makeEls();
+      els.evTargetSoc = Object.assign(document.createElement('input'), { type: 'number', value: '' });
+      createShownValues(() => [els.evTargetSoc]).hear({ evTargetSoc_percent: 81 });
+      updateEvPanel(els, [], {});
+      expect(drawEvSocChartTab).toHaveBeenCalledWith(els.evSocChartTab, [], expect.objectContaining({ targetSoc_percent: 81 }));
     });
 
     it('handles null targetSoc (empty string)', () => {
